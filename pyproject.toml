@@ -32,7 +32,7 @@ dependencies = [
 dev = [
     "pytest==9.2.0",
     "pytest-qt==4.5.0",
-    "hypothesis==6.170.12",
+    "hypothesis==6.170.17",
     "ruff==0.17.3",
     "mypy==2.4.0",
 ]

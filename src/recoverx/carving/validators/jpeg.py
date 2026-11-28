@@ -267,7 +267,12 @@ class JpegValidator(FormatValidator):
                     return (CandidateStatus.PREVIEW_VALIDATED, eoi_offset, "Valid EOI reached")
 
                 # Any other marker terminates the entropy scan
-                pos = ff_pos + 2
+                hasher.update(chunk[:ff_pos])
+                return (
+                    CandidateStatus.TRUNCATED,
+                    curr + ff_pos,
+                    f"Unexpected marker 0xFF{next_byte:02X} before EOI",
+                )
 
         return None
 

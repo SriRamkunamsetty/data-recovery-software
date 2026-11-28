@@ -297,6 +297,9 @@ class CandidateRepository:
                 c.created_at,
                 c.modified_at,
                 c.notes,
+                json.dumps([list(ext) for ext in c.data_extents]),
+                c.resident_mft_offset,
+                c.resident_sector_size,
             )
             for c in candidates
         ]
@@ -306,12 +309,16 @@ class CandidateRepository:
                 INSERT INTO candidates (
                     candidate_id, session_id, filename, relative_path,
                     source_offset, size_bytes, extension, status,
-                    source_method, sha256_hash, created_at, modified_at, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_method, sha256_hash, created_at, modified_at, notes,
+                    data_extents_json, resident_mft_offset, resident_sector_size
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(candidate_id) DO UPDATE SET
                     status = excluded.status,
                     sha256_hash = COALESCE(excluded.sha256_hash, candidates.sha256_hash),
-                    notes = excluded.notes;
+                    notes = excluded.notes,
+                    data_extents_json = excluded.data_extents_json,
+                    resident_mft_offset = excluded.resident_mft_offset,
+                    resident_sector_size = excluded.resident_sector_size;
                 """,
                 rows,
             )
@@ -322,7 +329,8 @@ class CandidateRepository:
             """
             SELECT candidate_id, filename, relative_path, source_offset,
                    size_bytes, extension, status, source_method, sha256_hash,
-                   created_at, modified_at, notes
+                   created_at, modified_at, notes,
+                   data_extents_json, resident_mft_offset, resident_sector_size
             FROM candidates WHERE session_id = ? ORDER BY source_offset ASC;
             """,
             (session_id,),
@@ -341,6 +349,12 @@ class CandidateRepository:
                 created_at=r["created_at"],
                 modified_at=r["modified_at"],
                 notes=r["notes"],
+                data_extents=tuple(
+                    (int(pair[0]), int(pair[1]))
+                    for pair in json.loads(r["data_extents_json"] or "[]")
+                ),
+                resident_mft_offset=r["resident_mft_offset"],
+                resident_sector_size=r["resident_sector_size"] or 512,
             )
             for r in cursor.fetchall()
         ]

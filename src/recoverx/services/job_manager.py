@@ -64,6 +64,7 @@ class JobManager:
         job_type: str,
         source_identifier: str,
         destination_path: Path | str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> CancellationToken:
         """Register a new job and acquire necessary source/destination locks."""
         norm_dest: str | None = None
@@ -91,7 +92,7 @@ class JobManager:
                             f"{existing_job_id} targeting '{active_dest}'"
                         )
 
-            token = CancellationToken()
+            token = cancellation_token if cancellation_token is not None else CancellationToken()
             job = ScanJobRecord(
                 job_id=job_id,
                 session_id=session_id,
@@ -159,6 +160,7 @@ class JobManager:
         job_type: str,
         source_identifier: str,
         destination_path: Path | str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> Iterator[CancellationToken]:
         """Context manager for acquiring and releasing a job cleanly."""
         token = self.register_job(
@@ -167,6 +169,7 @@ class JobManager:
             job_type=job_type,
             source_identifier=source_identifier,
             destination_path=destination_path,
+            cancellation_token=cancellation_token,
         )
         try:
             yield token

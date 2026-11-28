@@ -34,6 +34,7 @@ from recoverx.presentation.widgets.core import (
     Skeleton,
     make_label,
 )
+from recoverx.services.candidate_reader import read_candidate_preview_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -150,9 +151,8 @@ class FilePreviewDialog(QDialog):
             )
             return
 
-        read_len = min(self.candidate.size_bytes, MAX_PREVIEW_BYTES)
         try:
-            data = self.device.read_at(self.candidate.source_offset, read_len)
+            data = read_candidate_preview_bytes(self.device, self.candidate, MAX_PREVIEW_BYTES)
         except Exception as exc:
             logger.warning("Failed to read candidate bytes for preview: %s", exc)
             self._show_failure_message(f"Preview failed: Read error ({exc})")

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.domain.recovery import RecoveryResult
+from recoverx.services.candidate_reader import iter_candidate_chunks
 
 
 class RecoveryWriteError(Exception):
@@ -58,18 +59,17 @@ class RecoveryDestinationWriter:
 
         try:
             with open(temp_path, "wb") as f:
-                while bytes_written < total_to_read:
-                    to_read = min(self.chunk_size, total_to_read - bytes_written)
-                    data = read_chunk_fn(source_offset + bytes_written, to_read)
-                    if not data:
-                        raise RecoveryWriteError(
-                            "Unexpected end of source data at offset "
-                            f"{source_offset + bytes_written}"
-                        )
-
+                for data in iter_candidate_chunks(
+                    read_chunk_fn, candidate, chunk_size=self.chunk_size
+                ):
                     f.write(data)
                     hasher.update(data)
                     bytes_written += len(data)
+
+                if bytes_written < total_to_read:
+                    raise RecoveryWriteError(
+                        f"Unexpected end of source data at offset {source_offset + bytes_written}"
+                    )
 
                 f.flush()
                 os.fsync(f.fileno())

@@ -8,7 +8,10 @@ import time
 from pathlib import Path
 
 from recoverx.domain.session import DatabaseCorruptionError
-from recoverx.infrastructure.persistence.schema import MIGRATION_V1
+from recoverx.infrastructure.persistence.schema import (
+    MIGRATION_V1,
+    MIGRATION_V2_STATEMENTS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +141,20 @@ class DatabaseManager:
             )
             conn.commit()
 
-        # If future migrations (v2, v3) are added, apply sequentially here.
+        if current_version < 2:
+            existing_cols = {
+                row_info[1]
+                for row_info in conn.execute("PRAGMA table_info(candidates);").fetchall()
+            }
+            for stmt in MIGRATION_V2_STATEMENTS:
+                col_name = stmt.split("ADD COLUMN ", 1)[1].split(" ", 1)[0]
+                if col_name not in existing_cols:
+                    conn.execute(stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (2, ?);",
+                (time.time(),),
+            )
+            conn.commit()
 
     @property
     def connection(self) -> sqlite3.Connection:

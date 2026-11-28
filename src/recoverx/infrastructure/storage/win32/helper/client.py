@@ -79,6 +79,17 @@ class NamedPipeClient:
         self._is_connected = True
         return True
 
+    def connect_with_retry(self, timeout_ms: int = 5000, poll_interval_s: float = 0.1) -> bool:
+        """Poll until the elevated helper pipe becomes available or timeout elapses."""
+        import time
+
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            if self.connect(timeout_ms=250):
+                return True
+            time.sleep(poll_interval_s)
+        return False
+
     def send_request(self, req: HelperRequest) -> HelperResponse:
         """Send a request message and receive the response message synchronously."""
         if not self._is_connected:
@@ -90,36 +101,22 @@ class NamedPipeClient:
         if not _IS_WINDOWS or _kernel32 is None:
             raise OSError("Named pipe client requires Windows platform.")
 
+        from recoverx.infrastructure.storage.win32.helper.service import (
+            _read_framed_pipe,
+            _write_framed_pipe,
+        )
+
         req_bytes = req.serialize()
-        bytes_written = wintypes.DWORD(0)
-
-        # Write request
-        success = _kernel32.WriteFile(
-            wintypes.HANDLE(self._pipe_handle),
-            req_bytes,
-            len(req_bytes),
-            ctypes.byref(bytes_written),
-            None,
-        )
-        if not success:
+        pipe_handle = wintypes.HANDLE(self._pipe_handle)
+        if not _write_framed_pipe(pipe_handle, req_bytes, kernel32=_kernel32):
             err = ctypes.get_last_error()
-            raise DeviceReadError(f"Failed to write request to helper pipe (error {err})")
+            raise DeviceReadError(f"Failed to write framed request to helper pipe (error {err})")
 
-        # Read response
-        buf = ctypes.create_string_buffer(64 * 1024)
-        bytes_read = wintypes.DWORD(0)
-        success = _kernel32.ReadFile(
-            wintypes.HANDLE(self._pipe_handle),
-            buf,
-            len(buf),
-            ctypes.byref(bytes_read),
-            None,
-        )
-        if not success or bytes_read.value == 0:
+        resp_raw = _read_framed_pipe(pipe_handle, kernel32=_kernel32)
+        if resp_raw is None:
             err = ctypes.get_last_error()
-            raise DeviceReadError(f"Failed to read response from helper pipe (error {err})")
+            raise DeviceReadError(f"Failed to read framed response from helper pipe (error {err})")
 
-        resp_raw = buf.raw[: bytes_read.value]
         return HelperResponse.deserialize(resp_raw)
 
     def close(self) -> None:

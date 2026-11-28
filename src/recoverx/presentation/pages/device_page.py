@@ -509,9 +509,13 @@ class DeviceSelectionPage(Page):
                 device_path=dev.device_path, physical_disk_number=dev.physical_disk_number
             )
         except DeviceAccessDeniedError:
-            client = NamedPipeClient("recoverx_read_helper_default")
-            if not client.connect(timeout_ms=1000):
-                launch_elevated_helper("recoverx_read_helper_default")
+            import uuid
+
+            pipe_name = f"recoverx_read_helper_{uuid.uuid4().hex[:8]}"
+            client = NamedPipeClient(pipe_name)
+            if not client.connect(timeout_ms=500):
+                launch_elevated_helper(pipe_name)
+                client.connect_with_retry(timeout_ms=5000)
             reader = WindowsElevatedDeviceReader(
                 pipe_client=client,
                 device_path=dev.device_path,

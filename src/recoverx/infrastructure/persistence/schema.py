@@ -1,7 +1,13 @@
 """SQLite database schema and migrations for RecoverX session persistence."""
 
 # Current schema version
-LATEST_SCHEMA_VERSION = 1
+LATEST_SCHEMA_VERSION = 2
+
+MIGRATION_V2_STATEMENTS = (
+    "ALTER TABLE candidates ADD COLUMN data_extents_json TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE candidates ADD COLUMN resident_mft_offset INTEGER;",
+    "ALTER TABLE candidates ADD COLUMN resident_sector_size INTEGER NOT NULL DEFAULT 512;",
+)
 
 MIGRATION_V1 = """
 -- Schema migration version 1: Base session persistence

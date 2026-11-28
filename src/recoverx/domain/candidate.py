@@ -24,6 +24,9 @@ class RecoveryCandidate:
     created_at: float | None = None
     modified_at: float | None = None
     notes: str = ""
+    data_extents: tuple[tuple[int, int], ...] = ()
+    resident_mft_offset: int | None = None
+    resident_sector_size: int = 512
 
     def __post_init__(self) -> None:
         if not self.candidate_id.strip():

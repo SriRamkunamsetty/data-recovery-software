@@ -140,6 +140,9 @@ class NtfsFileSystem(FileSystemParser):
             status: CandidateStatus
             sha256_hash: str | None = None
             source_offset: int
+            data_extents: tuple[tuple[int, int], ...] = ()
+            resident_mft_offset: int | None = None
+            resident_sector_size: int = boot.bytes_per_sector
 
             data_attr = record.data_attribute
 
@@ -154,6 +157,7 @@ class NtfsFileSystem(FileSystemParser):
             # 2. Resident files: data is stored directly in the MFT record
             elif isinstance(data_attr, NtfsResidentAttribute):
                 content, source_offset = stream_reader.read_stream_bytes(record)
+                resident_mft_offset = mft_reader.record_to_byte_offset(record.record_number)
                 sha256_hash = hashlib.sha256(content).hexdigest()
 
                 if record.is_deleted:
@@ -180,6 +184,17 @@ class NtfsFileSystem(FileSystemParser):
                         if not first_run.is_sparse
                         else boot.base_offset
                     )
+
+                    extents_list: list[tuple[int, int]] = []
+                    remaining_bytes = file_size
+                    for run in data_attr.data_runs:
+                        if remaining_bytes <= 0:
+                            break
+                        run_len = min(remaining_bytes, run.cluster_count * boot.cluster_size)
+                        run_off = -1 if run.is_sparse else boot.lcn_to_byte_offset(run.lcn)
+                        extents_list.append((run_off, run_len))
+                        remaining_bytes -= run_len
+                    data_extents = tuple(extents_list)
 
                     if record.is_deleted:
                         # Check $Bitmap: have these clusters been reallocated/overwritten?
@@ -218,6 +233,9 @@ class NtfsFileSystem(FileSystemParser):
                     status=status,
                     sha256_hash=sha256_hash,
                     notes=f"NTFS MFT record {record.record_number}",
+                    data_extents=data_extents,
+                    resident_mft_offset=resident_mft_offset,
+                    resident_sector_size=resident_sector_size,
                 )
             )
 

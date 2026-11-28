@@ -4,6 +4,8 @@ import base64
 import contextlib
 import ctypes
 import logging
+import os
+import struct
 import sys
 import uuid
 from ctypes import wintypes
@@ -19,8 +21,6 @@ from recoverx.infrastructure.storage.win32.constants import (
     INVALID_HANDLE_VALUE,
     NMPWAIT_USE_DEFAULT_WAIT,
     PIPE_ACCESS_DUPLEX,
-    PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE,
     PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 )
@@ -28,6 +28,107 @@ from recoverx.infrastructure.storage.win32.helper.protocol import HelperRequest,
 from recoverx.infrastructure.storage.win32.reader import WindowsRawDeviceReader
 
 logger = logging.getLogger(__name__)
+
+_MAX_PIPE_FRAME_BYTES = 16 * 1024 * 1024
+
+
+class _SecurityAttributes(ctypes.Structure):
+    """Win32 SECURITY_ATTRIBUTES structure."""
+
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
+
+
+def _build_restricted_security_attributes() -> tuple[_SecurityAttributes | None, Any]:
+    """Build a SECURITY_ATTRIBUTES granting access only to Owner, Administrators, and SYSTEM."""
+    if os.name != "nt" or _kernel32 is None:
+        return None, None
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        sd_ptr = ctypes.c_void_p()
+        # Allow Generic All for Owner (OW), Builtin Admins (BA), and Local System (SY)
+        sddl = "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)"
+        ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            ctypes.c_wchar_p(sddl),
+            wintypes.DWORD(1),
+            ctypes.byref(sd_ptr),
+            None,
+        )
+        if not ok or not sd_ptr.value:
+            return None, None
+        sa = _SecurityAttributes(
+            nLength=ctypes.sizeof(_SecurityAttributes),
+            lpSecurityDescriptor=sd_ptr.value,
+            bInheritHandle=False,
+        )
+        return sa, sd_ptr
+    except Exception:
+        return None, None
+
+
+def _write_exact_pipe(pipe_handle: Any, data: bytes, kernel32: Any = _kernel32) -> bool:
+    """Write all bytes in `data` to a Win32 pipe handle."""
+    if kernel32 is None:
+        return False
+    view = memoryview(data)
+    written_total = 0
+    while written_total < len(data):
+        chunk = bytes(view[written_total:])
+        bytes_written = wintypes.DWORD(0)
+        ok = kernel32.WriteFile(
+            pipe_handle,
+            chunk,
+            len(chunk),
+            ctypes.byref(bytes_written),
+            None,
+        )
+        if not ok or bytes_written.value == 0:
+            return False
+        written_total += int(bytes_written.value)
+    return True
+
+
+def _read_exact_pipe(pipe_handle: Any, length: int, kernel32: Any = _kernel32) -> bytes | None:
+    """Read exactly `length` bytes from a Win32 pipe handle, or return None on EOF/error."""
+    if kernel32 is None or length < 0:
+        return None
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        buf = ctypes.create_string_buffer(min(remaining, 256 * 1024))
+        bytes_read = wintypes.DWORD(0)
+        ok = kernel32.ReadFile(
+            pipe_handle,
+            buf,
+            len(buf),
+            ctypes.byref(bytes_read),
+            None,
+        )
+        if not ok or bytes_read.value == 0:
+            return None
+        chunks.append(buf.raw[: int(bytes_read.value)])
+        remaining -= int(bytes_read.value)
+    return b"".join(chunks)
+
+
+def _write_framed_pipe(pipe_handle: Any, payload: bytes, kernel32: Any = _kernel32) -> bool:
+    """Write a 4-byte little-endian length-prefixed frame to a Win32 pipe handle."""
+    header = struct.pack("<I", len(payload))
+    return _write_exact_pipe(pipe_handle, header + payload, kernel32=kernel32)
+
+
+def _read_framed_pipe(pipe_handle: Any, kernel32: Any = _kernel32) -> bytes | None:
+    """Read a 4-byte little-endian length-prefixed frame from a Win32 pipe handle."""
+    header = _read_exact_pipe(pipe_handle, 4, kernel32=kernel32)
+    if header is None or len(header) != 4:
+        return None
+    (length,) = struct.unpack("<I", header)
+    if length == 0 or length > _MAX_PIPE_FRAME_BYTES:
+        return None
+    return _read_exact_pipe(pipe_handle, length, kernel32=kernel32)
 
 
 class ElevatedReadHelperService:
@@ -153,18 +254,24 @@ class ElevatedReadHelperService:
 
         kernel32 = _kernel32
 
+        pipe_buffer_size = 1024 * 1024
         while self._is_running:
-            # Create pipe instance
-            pipe_handle = kernel32.CreateNamedPipeW(
-                self.full_pipe_path,
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                64 * 1024,
-                64 * 1024,
-                NMPWAIT_USE_DEFAULT_WAIT,
-                None,
-            )
+            sec_attrs, sd_ptr = _build_restricted_security_attributes()
+            try:
+                # Create pipe instance with restricted DACL and 1 MiB buffer
+                pipe_handle = kernel32.CreateNamedPipeW(
+                    self.full_pipe_path,
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    pipe_buffer_size,
+                    pipe_buffer_size,
+                    NMPWAIT_USE_DEFAULT_WAIT,
+                    ctypes.byref(sec_attrs) if sec_attrs is not None else None,
+                )
+            finally:
+                if sd_ptr is not None:
+                    kernel32.LocalFree(sd_ptr)
 
             if pipe_handle in (0, INVALID_HANDLE_VALUE, -1):
                 logger.error("CreateNamedPipe failed on %s", self.full_pipe_path)
@@ -187,36 +294,18 @@ class ElevatedReadHelperService:
                 kernel32.CloseHandle(pipe_handle)
 
     def _handle_client_connection(self, pipe_handle: Any) -> None:
-        """Process stream messages from connected client."""
-        kernel32 = _kernel32
-        buf = ctypes.create_string_buffer(64 * 1024)
-        bytes_read = wintypes.DWORD(0)
-
+        """Process length-prefixed framed messages from connected client."""
         while self._is_running:
-            success = kernel32.ReadFile(
-                pipe_handle,
-                buf,
-                len(buf),
-                ctypes.byref(bytes_read),
-                None,
-            )
-            if not success or bytes_read.value == 0:
+            req_line = _read_framed_pipe(pipe_handle)
+            if req_line is None:
                 break
 
-            req_line = buf.raw[: bytes_read.value]
             try:
                 req = HelperRequest.deserialize(req_line)
                 resp = self.process_request(req)
                 resp_bytes = resp.serialize()
-
-                bytes_written = wintypes.DWORD(0)
-                kernel32.WriteFile(
-                    pipe_handle,
-                    resp_bytes,
-                    len(resp_bytes),
-                    ctypes.byref(bytes_written),
-                    None,
-                )
+                if not _write_framed_pipe(pipe_handle, resp_bytes):
+                    break
 
                 if req.command.upper() == "EXIT":
                     break

@@ -59,21 +59,14 @@ class ScanWorker(QThread):
             def progress_callback(progress: ScanProgress) -> None:
                 self.progress_updated.emit(progress)
 
-            # Pass progress callback to session_service.run_scan
-            result = self.session_service.coordinator.coordinate_scan(
+            result = self.session_service.run_scan(
+                session_id=self.session_id,
                 device=self.device,
                 enable_carving=self.enable_carving,
                 scan_lost_volumes=self.scan_lost_volumes,
                 progress_callback=progress_callback,
                 cancellation_token=self._cancellation_token,
             )
-
-            # Persist partitions and candidates in database
-            if result.partitions:
-                self.session_service.partition_repo.save_batch(self.session_id, result.partitions)
-
-            if result.candidates:
-                self.session_service.candidate_repo.save_batch(self.session_id, result.candidates)
 
             self.scan_completed.emit(result)
 

@@ -6,6 +6,7 @@ from recoverx.domain.enums import DeviceTriageStatus
 from recoverx.domain.session import DeviceTriageResult
 from recoverx.filesystems.exfat.parser import ExFatFileSystem
 from recoverx.filesystems.fat.parser import FatFileSystem
+from recoverx.filesystems.ntfs.parser import NtfsFileSystem
 from recoverx.infrastructure.storage.base import DeviceReadError, ReadOnlyBlockDevice
 from recoverx.partitions.analyzer import PartitionAnalyzer
 
@@ -28,6 +29,7 @@ class DeviceTriageService:
     def __init__(self) -> None:
         self._fat_parser = FatFileSystem()
         self._exfat_parser = ExFatFileSystem()
+        self._ntfs_parser = NtfsFileSystem()
 
     def triage_device(self, device: ReadOnlyBlockDevice) -> DeviceTriageResult:
         """Evaluate a read-only block device and classify its condition."""
@@ -82,8 +84,10 @@ class DeviceTriageService:
             )
 
         # 4. Check whole-disk filesystem (unpartitioned media / superfloppy)
-        if self._fat_parser.detect(device, base_offset=0) or self._exfat_parser.detect(
-            device, base_offset=0
+        if (
+            self._fat_parser.detect(device, base_offset=0)
+            or self._exfat_parser.detect(device, base_offset=0)
+            or self._ntfs_parser.detect(device, base_offset=0)
         ):
             return DeviceTriageResult(
                 status=DeviceTriageStatus.SUPPORTED_FILESYSTEM,
@@ -118,11 +122,33 @@ class DeviceTriageService:
                 recommend_imaging=False,
             )
 
-        # Check if any partition contains a supported filesystem
+        # Check if any partition is BitLocker-encrypted or contains a supported filesystem
         has_supported_fs = False
         for offset in candidate_offsets:
-            if self._fat_parser.detect(device, base_offset=offset) or self._exfat_parser.detect(
-                device, base_offset=offset
+            if offset + sector_len <= device.size_bytes:
+                try:
+                    part_sec0 = device.read_at(offset, sector_len)
+                    if b"-FVE-FS-" in part_sec0:
+                        return DeviceTriageResult(
+                            status=DeviceTriageStatus.ENCRYPTED_VOLUME,
+                            explanation=(
+                                "Encrypted volume detected (BitLocker metadata signature present "
+                                "on partition). Data is ciphertext and cannot be carved directly."
+                            ),
+                            recommended_action=(
+                                "Unlock and decrypt the volume using your recovery key or "
+                                "Windows BitLocker before attempting data recovery."
+                            ),
+                            can_scan=False,
+                            recommend_imaging=True,
+                        )
+                except DeviceReadError:
+                    pass
+
+            if (
+                self._fat_parser.detect(device, base_offset=offset)
+                or self._exfat_parser.detect(device, base_offset=offset)
+                or self._ntfs_parser.detect(device, base_offset=offset)
             ):
                 has_supported_fs = True
                 break

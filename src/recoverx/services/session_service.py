@@ -8,6 +8,7 @@ from pathlib import Path
 from recoverx.config import CollisionPolicy
 from recoverx.domain.recovery import RecoveryResult
 from recoverx.domain.session import (
+    CancellationToken,
     RecoverySession,
 )
 from recoverx.infrastructure.persistence.db import DatabaseManager
@@ -105,6 +106,7 @@ class SessionService:
         enable_carving: bool = False,
         scan_lost_volumes: bool = True,
         progress_callback: ScanProgressCallback | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> ScanCoordinatorResult:
         """Execute a coordinated recovery scan on a session's source device."""
         session = self.session_repo.get(session_id)
@@ -120,6 +122,7 @@ class SessionService:
             session_id=session_id,
             job_type="scan",
             source_identifier=source_id,
+            cancellation_token=cancellation_token,
         ) as token:
             result = self.coordinator.coordinate_scan(
                 device=device,

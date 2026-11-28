@@ -422,7 +422,7 @@ class ReportService:
 
     <h2>Verified Scope & Factual Limitations</h2>
     <div class="notice">
-      <p><strong>Supported Filesystems:</strong> FAT12, FAT16, FAT32, exFAT
+      <p><strong>Supported Filesystems:</strong> FAT12, FAT16, FAT32, exFAT, NTFS
         (metadata recovery & unallocated cluster verification).</p>
       <p><strong>Supported Carving Formats:</strong> JPEG, PNG, PDF, ZIP / OOXML,
         MP4 / MOV, HEIC, GIF, BMP, WAV / AVI, MP3, TIFF / RAW, SQLite.</p>

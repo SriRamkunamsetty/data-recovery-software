@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import platform
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,11 +18,60 @@ from recoverx.filesystems.base import FileSystemParser
 from recoverx.filesystems.exfat.parser import ExFatFileSystem
 from recoverx.filesystems.fat.parser import FatFileSystem
 from recoverx.filesystems.ntfs.parser import NtfsFileSystem
+from recoverx.infrastructure.storage.base import DeviceAccessDeniedError, ReadOnlyBlockDevice
 from recoverx.infrastructure.storage.image import DiskImageReader
-from recoverx.infrastructure.storage.resolver import FakeVolumeIdentityResolver
+from recoverx.infrastructure.storage.resolver import (
+    FakeVolumeIdentityResolver,
+    VolumeIdentityResolver,
+)
+from recoverx.infrastructure.storage.win32.helper.client import (
+    NamedPipeClient,
+    WindowsElevatedDeviceReader,
+    launch_elevated_helper,
+)
+from recoverx.infrastructure.storage.win32.reader import WindowsRawDeviceReader
+from recoverx.infrastructure.storage.win32.resolver import WindowsVolumeIdentityResolver
 from recoverx.partitions.analyzer import PartitionAnalyzer
 from recoverx.services.disk_imaging_service import DiskImagingService
 from recoverx.services.recovery_service import RecoveryService
+
+
+def _default_resolver() -> VolumeIdentityResolver:
+    """Return the platform-appropriate volume identity resolver."""
+    if platform.system() == "Windows":
+        return WindowsVolumeIdentityResolver()
+    return FakeVolumeIdentityResolver()
+
+
+def _open_source_device(source: str) -> ReadOnlyBlockDevice:
+    """Open either a disk image path or a Windows physical drive path."""
+    if source.startswith("\\\\.\\"):
+        drive_num: int | None = None
+        if "PhysicalDrive" in source:
+            suffix = source.split("PhysicalDrive", 1)[1]
+            if suffix.isdigit():
+                drive_num = int(suffix)
+        try:
+            return WindowsRawDeviceReader(device_path=source, physical_disk_number=drive_num)
+        except DeviceAccessDeniedError:
+            import uuid
+
+            pipe_name = f"recoverx_read_helper_{uuid.uuid4().hex[:8]}"
+            client = NamedPipeClient(pipe_name)
+            if not client.connect(timeout_ms=500):
+                launch_elevated_helper(pipe_name)
+                client.connect_with_retry(timeout_ms=5000)
+            return WindowsElevatedDeviceReader(
+                pipe_client=client,
+                device_path=source,
+                physical_disk_number=drive_num,
+                owns_client=True,
+            )
+
+    source_path = Path(source).resolve()
+    if not source_path.exists():
+        raise FileNotFoundError(f"Source image not found: {source_path}")
+    return DiskImageReader(source_path)
 
 
 def _format_size(size_bytes: int) -> str:
@@ -176,7 +226,7 @@ def _handle_recover(args: argparse.Namespace) -> int:
         policy = CollisionPolicy.OVERWRITE_NEVER
 
     # Step 1: Pre-validate destination directory separation before reading or scanning
-    resolver = FakeVolumeIdentityResolver()
+    resolver = _default_resolver()
     from recoverx.services.destination_validator import validate_destination_directory
 
     try:
@@ -394,8 +444,10 @@ def _handle_partitions(args: argparse.Namespace) -> int:
 
 def _handle_image(args: argparse.Namespace) -> int:
     """Handle `recoverx image` command."""
-    source_path = Path(args.source).resolve()
-    if not source_path.exists():
+    raw_source = str(args.source)
+    is_physical = raw_source.startswith("\\\\.\\")
+    source_path = Path(raw_source) if is_physical else Path(raw_source).resolve()
+    if not is_physical and not source_path.exists():
         sys.stderr.write(f"Error: Source image not found: {source_path}\n")
         return 1
 
@@ -420,11 +472,11 @@ def _handle_image(args: argparse.Namespace) -> int:
             )
             sys.stderr.flush()
 
-    resolver = FakeVolumeIdentityResolver()
+    resolver = _default_resolver()
     service = DiskImagingService(resolver=resolver)
 
     try:
-        with DiskImageReader(source_path) as reader:
+        with _open_source_device(raw_source) as reader:
             res = service.acquire_image(
                 source_device=reader,
                 destination_image_path=dest_path,

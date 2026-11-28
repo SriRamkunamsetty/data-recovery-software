@@ -35,10 +35,10 @@ def _make_dummy_identity(disk_id: str = "0x12345678") -> DeviceIdentity:
 def test_database_manager_memory_and_migrations() -> None:
     """Test memory database initialization and migrations applied."""
     db = DatabaseManager(":memory:")
-    cursor = db.connection.execute("SELECT version FROM schema_migrations;")
+    cursor = db.connection.execute("SELECT MAX(version) FROM schema_migrations;")
     row = cursor.fetchone()
     assert row is not None
-    assert row[0] == 1
+    assert row[0] == 2
     db.close()
 
 
@@ -236,3 +236,26 @@ def test_corruption_recovery_path(tmp_path: Path) -> None:
     session_repo2 = SessionRepository(db2.connection)
     assert len(session_repo2.list_all()) == 0  # Rebuilt clean, unblocked
     db2.close()
+
+
+def test_database_manager_migrates_v1_to_v2(tmp_path: Path) -> None:
+    """Existing v1 databases are automatically migrated to v2 with NTFS extent columns."""
+    import sqlite3
+
+    from recoverx.infrastructure.persistence.schema import MIGRATION_V1
+
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(MIGRATION_V1)
+    conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (1, 100.0);")
+    conn.commit()
+    conn.close()
+
+    db = DatabaseManager(db_path)
+    cols = [c[1] for c in db.connection.execute("PRAGMA table_info(candidates);").fetchall()]
+    assert "data_extents_json" in cols
+    assert "resident_mft_offset" in cols
+    assert "resident_sector_size" in cols
+    row = db.connection.execute("SELECT MAX(version) FROM schema_migrations;").fetchone()
+    assert row is not None and row[0] == 2
+    db.close()

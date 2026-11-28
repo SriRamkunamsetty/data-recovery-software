@@ -148,10 +148,14 @@ class ScanCoordinator:
 
         part_analysis = PartitionAnalyzer.analyze(device, force_lost_volume_scan=scan_lost_volumes)
         all_partitions = list(part_analysis.partitions)
-        for idx, vc in enumerate(part_analysis.volume_candidates, start=len(all_partitions) + 1):
+        seen_start_sectors = {p.start_sector for p in all_partitions}
+        for vc in part_analysis.volume_candidates:
+            if vc.start_sector in seen_start_sectors:
+                continue
+            seen_start_sectors.add(vc.start_sector)
             all_partitions.append(
                 PartitionInfo(
-                    partition_number=idx,
+                    partition_number=len(all_partitions) + 1,
                     start_sector=vc.start_sector,
                     sector_count=vc.sector_count,
                     sector_size=vc.sector_size,
@@ -268,6 +272,12 @@ class ScanCoordinator:
 
         rebased: list[RecoveryCandidate] = []
         for c in candidates:
+            rebased_extents = tuple(
+                (off + base_offset if off >= 0 else -1, ln) for off, ln in c.data_extents
+            )
+            rebased_mft_off = (
+                c.resident_mft_offset + base_offset if c.resident_mft_offset is not None else None
+            )
             rebased.append(
                 RecoveryCandidate(
                     candidate_id=c.candidate_id,
@@ -282,6 +292,9 @@ class ScanCoordinator:
                     created_at=c.created_at,
                     modified_at=c.modified_at,
                     notes=c.notes,
+                    data_extents=rebased_extents,
+                    resident_mft_offset=rebased_mft_off,
+                    resident_sector_size=c.resident_sector_size,
                 )
             )
         return rebased
@@ -333,6 +346,9 @@ class ScanCoordinator:
                             if meta_cand.notes
                             else f"Carving validated: {carved_match.status.value}"
                         ),
+                        data_extents=meta_cand.data_extents,
+                        resident_mft_offset=meta_cand.resident_mft_offset,
+                        resident_sector_size=meta_cand.resident_sector_size,
                     )
                 )
             else:

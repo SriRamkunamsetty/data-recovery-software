@@ -379,9 +379,83 @@ This document tracks all key technical, architectural, tooling, and dependency d
   5. Controls without behavior were removed (rule 8 of CLAUDE.md). Scan modes are now Quick and Deep, matching the two real flag combinations. Capability labels come from `presentation/capabilities.py` and say "Beta" until independent-tool and real-device validation exists.
   6. Device enumeration and the physical-device check run off the UI thread (`presentation/async_util.py`). Opening a device (which may trigger UAC) is an explicit "Check device" action.
   7. Entrance animations use a graphics effect that never changes layout geometry, are removed on the next event-loop tick, and honour `RECOVERX_REDUCE_MOTION=1`.
-* **Known follow-ups (not part of this change):** the elevated-helper pipe still uses a fixed default name and no client authentication; reports do not store per-file recovery results; `docs/CAPABILITIES.md` still says "Supported" for filesystems.
+* **Follow-up resolution:** All initial follow-ups were completed in ADR 021, ADR 022, and ADR 026 (private `RXH2` authenticated pipe, per-file report metadata, and dynamic `docs/CAPABILITIES.md` alignment).
 
+---
 
+## ADR 021: Threat Model, Honest Capability Matrix & Strict Status Separation (M14–M15)
 
+* **Status:** Accepted
+* **Decision:**
+  1. Document trust boundaries and untrusted-media risks in `docs/THREAT_MODEL.md`.
+  2. Derive UI capability badges dynamically from `docs/CAPABILITIES.md` (`src/recoverx/presentation/capabilities.py`), reporting `Partial` / `Not supported` / prototype notes honestly until hardware validation runs complete.
+  3. Separate `CandidateStatus` (strictly matching the 8 values in `docs/STATUSES.md`, enforced by `tests/safety/test_status_model_safety.py`) from `AllocationState` (`ALLOCATED`, `DELETED_CHAIN_ASSUMED`, `OVERWRITTEN`, `DAMAGED_METADATA`, `UNALLOCATED`, `UNRECOVERABLE`) and bump the SQLite persistence schema (`LATEST_SCHEMA_VERSION = 3`) with idempotent `v1/v2 -> v3` migrations.
 
+---
+
+## ADR 022: Win32 Allowlist, System-Disk Refusal & Authenticated Binary Helper IPC (M16–M18)
+
+* **Status:** Accepted
+* **Decision:**
+  1. Codify approved read-only Win32 calls and IOCTLs in `docs/WIN32_ALLOWLIST.md`, enforced at runtime in `src/recoverx/infrastructure/storage/win32/api.py` (`GENERIC_READ`, `OPEN_EXISTING`, path regex, `ALLOWED_IOCTL_CODES`) and statically via AST scanning in `tests/safety/test_win32_safety.py`.
+  2. Relocate default `work_directory` out of working copies to OS app-data (`%LOCALAPPDATA%\RecoverX` / XDG data dir), block active OS/boot/pagefile disks unconditionally, and require explicit CLI/UI confirmation before opening fixed disks.
+  3. Replace insecure default-named JSON+base64 pipe protocol with pure binary `RXH2` framing over `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` (`nMaxInstances=1`), caller SID DACL + `GetNamedPipeClientProcessId` verification, HMAC-SHA256 `AUTH` secret handshake, identity-re-enumerated `OPEN`, parent-PID watchdog, `CancelIoEx`, and 1 MiB server read caps.
+
+---
+
+## ADR 023: Sandboxed Preview Isolation, Rootless Scans & Adversarial Caps (M20–M24)
+
+* **Status:** Accepted
+* **Decision:**
+  1. Confine out-of-process `PreviewSandbox` workers using Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, 256 MiB memory ceiling, `ActiveProcessLimit=1`, `BasicUIRestrictions`) / POSIX `RLIMIT_AS`, stripped environments (`TEMP`-isolated profile paths), 8 MiB stdout caps, and `QImageReader.setAllocationLimit(64)` pre-checks. Only sandboxed decode success authorizes `CandidateStatus.PREVIEW_VALIDATED`.
+  2. Add orphaned directory-cluster scan fallbacks for FAT, checksummed entry-set scan fallbacks for exFAT, `FILE` signature scan fallbacks for NTFS, explicit refusal for NTFS compressed/EFS streams, and `mkfs.*` / `mtools` Linux oracle integration suites.
+  3. Enforce `AppConfig` ceilings (`max_fat_chain_length`, `max_directory_entries`, `max_mft_records`, `max_data_runs_per_attr`, `max_gpt_partitions`, `max_zip_entries`, `max_declared_file_size_bytes`), destination capacity + FAT32 4 GiB-1 file-limit pre-checks, and independent post-write disk re-read SHA-256 verification prior to `os.replace`.
+
+---
+
+## ADR 024: Carving Performance, Parallel Read-Ahead & Bi-Fragment Gap Carving (M26–M28)
+
+* **Status:** Accepted
+* **Benchmark Measurements (Windows x64, 64 MiB deterministic synthetic image, `tools/carving_benchmark.py` & `tools/benchmark_corpus.py`):**
+  - Sequential (`workers=1`): `0.3495s` (`183.11 MiB/s`), `2.15 MiB` peak traced memory, `3/3` embedded payloads matched.
+  - Parallel read-ahead (`workers=4`, `readahead_chunks=4`): `0.3409s` (`187.72 MiB/s`), `6.63 MiB` peak traced memory, `3/3` matched with identical candidate signatures.
+  - Validator corpus check (`tools/benchmark_corpus.py`): `4/4` exact structural matches on committed seed payloads, `0/12` false `Structure validated` promotions on random noise sectors.
+* **Decision:**
+  1. Extend `CarvingScanner` with opt-in `workers` + bounded `readahead_chunks` queue + `_ThreadSafeDeviceProxy`, maintaining identical deterministic candidate discovery/deduplication order and single-chunk `CancellationToken` responsiveness.
+  2. Implement `BiFragmentReassembler` (`src/recoverx/carving/fragmented.py`) using `SegmentedBlockDevice` to bridge single intervening gaps for truncated JPEG and MP4/MOV streams (`RecoverySourceMethod.REASSEMBLED`).
+
+---
+
+## ADR 025: Supply Chain Security, Governance & Release Readiness (M25, M29)
+
+* **Status:** Accepted (License and Authenticode certificate remain owner actions)
+* **Decision:**
+  1. Maintain SHA-256 hashed dependency lockfile (`requirements-lock.txt`), weekly Dependabot configuration (`.github/dependabot.yml`), full 40-char SHA Action pinning with `permissions: contents: read`, nightly fuzz CI (`.github/workflows/fuzz-nightly.yml`), and `pip-audit` CI gating.
+  2. Provide `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue/PR templates, and an end-to-end validator authoring dry-run test (`tests/unit/test_contributing_dryrun.py`).
+  3. Keep `LICENSE` and `pyproject.toml` marked `"Owner to decide"`; no binary release may ship until owner selects a final license, completes physical hardware validation (`docs/WINDOWS_SPIKE_FINDINGS.md`, `docs/HARDWARE_VALIDATION.md`), and signs deliverables with an Authenticode certificate (`packaging/SIGNING.md`).
+
+---
+
+## ADR 026: Wave 1 & Wave 2 Unification (Format Expansion, Fixed VHD, GUI Disk Imaging, Safety Scanner Expansion & v1.0.0 Alignment)
+
+* **Status:** Accepted
+* **Context:** Following M14–M29, additional format coverage (`7z`, `AVIF`, `CR3`, `ODT/ODS/ODP`, raw headerless `MP3`, `WEBP`), fixed `.vhd` container reading, a dedicated GUI `DiskImagingPage`, expanded safety scanning, and packaging/documentation consistency were required before cutting `1.0.0` release candidates.
+* **Decision:**
+  1. **Container & Format Coverage:** Support read-only fixed `.vhd` (`conectix` type 2) footers in `DiskImageReader` (cleanly rejecting dynamic/differencing VHDs), add `SevenZipValidator` (`.7z`), and extend `IsoBmffValidator` (`AVIF`, `CR3`), `ZipValidator` (`ODT/ODS/ODP`, `EPUB`), `Mp3Validator` (raw MPEG frames), and `RiffValidator` (`WEBP`) — bringing `SignatureRegistry.default_registry()` to 12 structural format validators.
+  2. **Status Model AST Safety Scanner:** Expand `tests/safety/test_status_model_safety.py` across `carving/`, `filesystems/`, `partitions/`, `services/`, and non-preview `presentation/` (excluding `presentation/preview/` and `presentation/dialogs/preview_dialog.py`) using AST context inspection so only `PreviewSandbox` may assign `CandidateStatus.PREVIEW_VALIDATED`, while read-only status comparisons (`report_service.py`) and label maps (`status_view.py`) remain permitted.
+  3. **Packaging, CI & Version Unification:** Align version `"1.0.0"` across `_version.py`, `pyproject.toml`, `settings_page.py`, `AppxManifest.xml`, `build_installer.py`, `build_msix.py`, `installer_wizard.py`, and canonical `packaging/installer.iss` (removing redundant `packaging/recoverx.iss`). Resolve `docs/CAPABILITIES.md` via `sys._MEIPASS` first in `capabilities.py`, eliminate inline PowerShell string interpolation in `installer_wizard.py` (`winreg` + static env-var PowerShell script), build `packaging/recoverx.spec` in Windows CI, and verify the frozen binary via `scripts/smoke_test_clean_machine.py --exe`.
+  4. **Cross-Document Accuracy:** Align `README.md`, `ARCHITECTURE.md`, `USER_GUIDE.md`, `BUILDING.md`, `TESTING.md`, `SECURITY.md`, `RECOVERY_LIMITATIONS.md`, `CHANGELOG.md`, `RELEASE_NOTES.md`, `CLAUDE.md`, `PROGRESS.md`, `docs/CAPABILITIES.md`, `docs/LICENSES.md`, and `docs/MICROSOFT_STORE_DEPLOYMENT_GUIDE.md` strictly with observed codebase behavior and honest `Partial` / pending hardware validation status.
+  5. **Post-Wave Benchmark & Verification Metrics:** On a 64 MiB synthetic image after adding `SevenZipValidator`, parallel/bi-fragment updates, and expanded corpus seeds (`sample_mp4.bin`, `sample_7z.bin`), `tools/carving_benchmark.py` measured `147.57 MiB/s` (`workers=1`) / `155.22 MiB/s` (`workers=4`, `6.51 MiB` peak traced memory, `3/3` matched), `tools/benchmark_corpus.py` scored `6/6` exact structure matches with `0/16` random-noise false positives, and `scripts/smoke_test_clean_machine.py --python --gui` passed `7/7` checks alongside `423 passed, 5 skipped` in `pytest`.
+
+---
+
+## ADR 027: Container Formats (`Dynamic VHD`, `E01`), `NTFS LZNT1`, `ext4`, and Independent Carving Oracles
+
+* **Status:** Accepted
+* **Context:** Several capabilities marked `Partial` or `Not supported` in `docs/CAPABILITIES.md` and `RECOVERY_LIMITATIONS.md` could be implemented and externally verified purely in software: read-only Dynamic `.vhd` and `.e01` (`EVF` v1) containers, pure-Python NTFS `LZNT1` decompression, read-only `ext4` metadata recovery, and independent-tool validation for core carved file formats.
+* **Decision:**
+  1. **Containers (`vhd.py`, `ewf.py`, `image.py`):** Support read-only Dynamic `.vhd` (`DiskType == 3` BAT + MSB-first sector bitmap) and multi-segment EWF v1 `.e01` (`EVF` zlib chunks, Adler-32 section checks, bounded 32-entry LRU cache), while refusing differencing VHDs and missing/corrupt segments with `DeviceReadError`. Update `device_page.py` and `imaging_page.py` filters to accept `*.e01`.
+  2. **NTFS Compression & Persistence Schema `v5` (`lznt1.py`, `mft_record.py`, `data_recovery.py`, `parser.py`, `candidate_reader.py`, `schema.py`):** Implement `[MS-XCA]` `LZNT1` decompression verified against Windows `ntdll.RtlCompressBuffer`, persist compression-unit fields (`ntfs_compression_unit`, `ntfs_cluster_size`, `ntfs_initialized_size`) in SQLite `LATEST_SCHEMA_VERSION = 5`, and keep EFS-encrypted streams strictly refused as `UNVERIFIED` / `UNRECOVERABLE`.
+  3. **Read-Only `ext4` (`filesystems/ext4/`):** Implement superblock (`+1024` + backup group fallback), 32/64-byte group descriptors, block bitmap checks, extent tree + legacy direct/indirect blocks, and directory slack deleted entry recovery wired into `LostVolumeScanner`, `DeviceTriageService`, `ScanCoordinator`, and `ReportService` (`Partial` pending Linux `mkfs.ext4` oracle).
+  4. **Independent Carving Oracles (`tests/integration/test_carving_independent_oracles.py`):** Validate end-to-end carving and SHA-256 recovery against independent external encoders (`ffmpeg`, Qt `QImage`, Qt `QPdfWriter`, `libsqlite3`, `zipfile`) for 14 core formats (`JPG`, `PNG`, `BMP`, `GIF`, `WEBP`, `TIF`, `PDF`, `MP4`, `MOV`, `AVI`, `WAV`, `MP3`, `ZIP`, `SQLite`), promoting **Signature Carving (Core Verified)** to `Supported` under `CLAUDE.md` Rule 10 while leaving `APFS / Btrfs`, EFS/BitLocker decryption, `7z`/`HEIC`/`Camera RAW`/`OOXML` external encoders, and physical USB/SD hardware validation (`docs/HARDWARE_VALIDATION.md`) honestly scoped.
 

@@ -3,8 +3,14 @@
 import struct
 from dataclasses import dataclass
 
+from recoverx.config import AppConfig
 from recoverx.filesystems.base import CorruptedBootSectorError
-from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
+from recoverx.infrastructure.storage.base import (
+    DeviceClosedError,
+    DeviceOutOfBoundsError,
+    DeviceReadError,
+    ReadOnlyBlockDevice,
+)
 
 EXFAT_OEM_NAME = b"EXFAT   "
 BOOT_SIGNATURE = b"\x55\xaa"
@@ -217,32 +223,200 @@ class ExFatVbr:
                 (actual_chk,) = struct.unpack_from("<I", vbr_region, sec11_offset)
                 if expected_chk == actual_chk:
                     return vbr
-                else:
-                    primary_error = CorruptedBootSectorError(
-                        f"Boot checksum mismatch: exp 0x{expected_chk:08X}, got 0x{actual_chk:08X}"
-                    )
+                primary_error = CorruptedBootSectorError(
+                    f"Boot checksum mismatch: exp 0x{expected_chk:08X}, got 0x{actual_chk:08X}"
+                )
             else:
                 return vbr
-        except CorruptedBootSectorError as e:
+        except (
+            CorruptedBootSectorError,
+            DeviceReadError,
+            DeviceOutOfBoundsError,
+            DeviceClosedError,
+        ) as e:
             primary_error = e
 
-        # 2. Try Backup Boot Region (sectors 12..23)
-        # We need sector size; try common 512 and 4096
-        for bps in (512, 4096):
+        # 2. Try Backup Boot Region (sectors 12..23) across valid sector sizes
+        probe_sizes: list[int] = []
+        for bps in (reader.logical_sector_size, 512, 1024, 2048, 4096):
+            if bps in (512, 1024, 2048, 4096) and bps not in probe_sizes:
+                probe_sizes.append(bps)
+
+        for bps in probe_sizes:
             backup_offset = base_offset + (12 * bps)
-            if backup_offset + 512 <= reader.size_bytes:
-                try:
-                    sec_12 = reader.read_at(backup_offset, 512)
-                    backup_vbr = cls.from_bytes(
-                        sec_12,
-                        base_offset=base_offset,
-                        device_size_bytes=reader.size_bytes,
-                        is_backup=True,
-                    )
-                    return backup_vbr
-                except CorruptedBootSectorError:
+            if backup_offset + 512 > reader.size_bytes:
+                continue
+            try:
+                sec_12 = reader.read_at(backup_offset, 512)
+                backup_vbr = cls.from_bytes(
+                    sec_12,
+                    base_offset=base_offset,
+                    device_size_bytes=reader.size_bytes,
+                    is_backup=True,
+                )
+                if backup_vbr.bytes_per_sector != bps:
                     continue
 
-        if primary_error:
+                region_len = 12 * bps
+                if backup_offset + region_len <= reader.size_bytes:
+                    backup_region = reader.read_at(backup_offset, region_len)
+                    expected_chk = calculate_exfat_vbr_checksum(backup_region, bps)
+                    (actual_chk,) = struct.unpack_from("<I", backup_region, 11 * bps)
+                    if expected_chk != actual_chk:
+                        continue
+                return backup_vbr
+            except (
+                CorruptedBootSectorError,
+                DeviceReadError,
+                DeviceOutOfBoundsError,
+                DeviceClosedError,
+            ):
+                continue
+
+        if isinstance(primary_error, CorruptedBootSectorError):
             raise primary_error
+        if primary_error is not None:
+            raise CorruptedBootSectorError(
+                f"Failed to read valid exFAT VBR at offset {base_offset}: {primary_error}"
+            ) from primary_error
         raise CorruptedBootSectorError("No valid exFAT boot record located")
+
+
+def exfat_clusters_to_extents(
+    clusters: list[int],
+    vbr: ExFatVbr,
+    data_length: int,
+    valid_data_length: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    """Coalesce exFAT cluster numbers into contiguous (offset, length) byte extents.
+
+    If ``valid_data_length`` < ``data_length``, appends a sparse ``(-1, tail)`` extent
+    for the uninitialized zero-filled tail ``[ValidDataLength, DataLength)``.
+    """
+    if data_length <= 0:
+        return ()
+
+    vdl = data_length if valid_data_length is None else max(0, min(valid_data_length, data_length))
+    extents: list[tuple[int, int]] = []
+
+    if vdl > 0 and clusters:
+        cluster_size = vbr.cluster_size_bytes
+        remaining = vdl
+        run_start: int | None = None
+        run_prev: int | None = None
+        run_clusters = 0
+
+        def _flush() -> None:
+            nonlocal remaining
+            if run_start is None or run_clusters <= 0 or remaining <= 0:
+                return
+            take = min(remaining, run_clusters * cluster_size)
+            extents.append((vbr.cluster_to_byte_offset(run_start), take))
+            remaining -= take
+
+        for clus in clusters:
+            if not vbr.is_valid_cluster_num(clus) or remaining <= 0:
+                break
+            if run_start is None:
+                run_start = clus
+                run_prev = clus
+                run_clusters = 1
+            elif run_prev is not None and clus == run_prev + 1:
+                run_prev = clus
+                run_clusters += 1
+            else:
+                _flush()
+                if remaining <= 0:
+                    run_start = None
+                    break
+                run_start = clus
+                run_prev = clus
+                run_clusters = 1
+
+        _flush()
+
+    if vdl < data_length:
+        # Only append zero tail if we didn't truncate inside valid_data_length
+        covered_valid = sum(ln for _, ln in extents)
+        if covered_valid == vdl:
+            extents.append((-1, data_length - vdl))
+
+    return tuple(extents)
+
+
+class ExFatFatReader:
+    """Reads 32-bit exFAT FAT entries and resolves cluster chains."""
+
+    def __init__(
+        self,
+        reader: ReadOnlyBlockDevice,
+        vbr: ExFatVbr,
+        max_chain_length: int | None = None,
+    ) -> None:
+        self.reader = reader
+        self.vbr = vbr
+        self.fat_offset = vbr.fat_byte_offset
+        self.fat_size = vbr.fat_length_sectors * vbr.bytes_per_sector
+        self.max_chain_length = (
+            max_chain_length if max_chain_length is not None else AppConfig().max_fat_chain_length
+        )
+        self._cached_fat: bytes | None = None
+        if 0 < self.fat_size <= 16 * 1024 * 1024:
+            try:
+                self._cached_fat = self.reader.read_at(self.fat_offset, self.fat_size)
+            except Exception:
+                self._cached_fat = None
+
+    def get_cluster_value(self, cluster_num: int) -> int:
+        """Read raw 32-bit exFAT FAT entry for ``cluster_num``."""
+        if not self.vbr.is_valid_cluster_num(cluster_num):
+            raise ValueError(
+                f"Cluster {cluster_num} out of exFAT bounds [2, {2 + self.vbr.cluster_count - 1}]"
+            )
+        entry_off = cluster_num * 4
+        if self._cached_fat is not None and entry_off + 4 <= len(self._cached_fat):
+            (val,) = struct.unpack_from("<I", self._cached_fat, entry_off)
+            return int(val)
+        raw = self.reader.read_at(self.fat_offset + entry_off, 4)
+        (val,) = struct.unpack("<I", raw)
+        return int(val)
+
+    def get_cluster_chain(
+        self,
+        start_cluster: int,
+        max_clusters: int | None = None,
+    ) -> tuple[list[int], bool]:
+        """Follow 32-bit exFAT FAT chain from ``start_cluster``.
+
+        Returns:
+            Tuple of (ordered cluster list, reached_clean_eoc).
+        """
+        if not self.vbr.is_valid_cluster_num(start_cluster):
+            return [], False
+
+        limit = max_clusters if max_clusters is not None else self.max_chain_length
+        if limit <= 0:
+            return [], False
+
+        clusters: list[int] = []
+        visited: set[int] = set()
+        curr = start_cluster
+
+        while len(clusters) < limit:
+            if not self.vbr.is_valid_cluster_num(curr) or curr in visited:
+                return clusters, False
+            visited.add(curr)
+            clusters.append(curr)
+
+            try:
+                next_val = self.get_cluster_value(curr)
+            except Exception:
+                return clusters, False
+
+            if next_val >= 0xFFFFFFF8:
+                return clusters, True
+            if next_val == 0xFFFFFFF7 or next_val == 0:
+                return clusters, False
+            curr = next_val
+
+        return clusters, False

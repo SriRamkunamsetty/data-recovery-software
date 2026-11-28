@@ -3,12 +3,14 @@
 import hashlib
 import logging
 import math
+import threading
 
 from recoverx.domain.device import DeviceIdentity, StorageDevice
 from recoverx.domain.enums import DeviceTriageStatus
 from recoverx.infrastructure.storage.base import (
     DeviceClosedError,
     DeviceDisconnectedError,
+    DeviceReadError,
     ReadOnlyBlockDevice,
 )
 from recoverx.infrastructure.storage.win32.api import (
@@ -55,6 +57,7 @@ class WindowsRawDeviceReader(ReadOnlyBlockDevice):
         self._disk_number = physical_disk_number
         self._handle = INVALID_HANDLE_VALUE
         self._is_closed = True
+        self._io_lock = threading.Lock()
 
         # Open handle strictly in read-only mode (Rule 1 of CLAUDE.md)
         # Using FILE_SHARE_READ | FILE_SHARE_WRITE to avoid blocking other readers
@@ -70,15 +73,27 @@ class WindowsRawDeviceReader(ReadOnlyBlockDevice):
         # Query disk geometry & length
         self._size_bytes, self._sector_size = self._query_geometry(force_sector_size)
 
+        # Query real hardware descriptor (vendor, product, serial, bus type, removable)
+        from recoverx.infrastructure.storage.win32.discovery import (
+            query_storage_device_descriptor,
+        )
+
+        vendor, product, serial, bus_type, is_removable = query_storage_device_descriptor(
+            self._handle
+        )
+
         # Compute sector 0 fingerprint for forensic identity
         sector0_hash = self._compute_sector0_hash()
 
-        self._identity = DeviceIdentity(
-            vendor="Windows",
-            product=f"Physical Disk {physical_disk_number}"
+        fallback_product = (
+            f"Physical Disk {physical_disk_number}"
             if physical_disk_number is not None
-            else device_path,
-            serial="",
+            else device_path
+        )
+        self._identity = DeviceIdentity(
+            vendor=vendor,
+            product=fallback_product if product == "Unknown" else product,
+            serial=serial,
             capacity_bytes=self._size_bytes,
             logical_sector_size=self._sector_size,
             physical_sector_size=self._sector_size,
@@ -88,12 +103,12 @@ class WindowsRawDeviceReader(ReadOnlyBlockDevice):
 
         self._device_info = StorageDevice(
             identity=self._identity,
-            bus_type="USB" if "PhysicalDrive" in device_path else "Direct",
+            bus_type=bus_type,
             physical_disk_number=self._disk_number,
             drive_letters=(),
-            is_removable=True,
+            is_removable=is_removable,
             is_read_only=True,
-            triage_status=DeviceTriageStatus.SUPPORTED_FILESYSTEM,
+            triage_status=DeviceTriageStatus.UNKNOWN,
             source_path=device_path,
         )
 
@@ -180,9 +195,17 @@ class WindowsRawDeviceReader(ReadOnlyBlockDevice):
         """
         if self._is_closed:
             raise DeviceClosedError(f"Cannot revalidate closed device {self.device_path}")
+        if not self._identity.sector0_hash:
+            raise DeviceDisconnectedError(
+                f"Cannot revalidate {self.device_path}: initial sector 0 fingerprint is missing."
+            )
 
         current_hash = self._compute_sector0_hash()
-        if self._identity.sector0_hash and current_hash != self._identity.sector0_hash:
+        if not current_hash:
+            raise DeviceDisconnectedError(
+                f"Cannot revalidate {self.device_path}: failed to read sector 0."
+            )
+        if current_hash != self._identity.sector0_hash:
             raise DeviceDisconnectedError(
                 f"Device identity mismatch on {self.device_path}! Expected sector 0 hash "
                 f"{self._identity.sector0_hash[:16]}..., got {current_hash[:16]}.... "
@@ -207,18 +230,18 @@ class WindowsRawDeviceReader(ReadOnlyBlockDevice):
         aligned_end = math.ceil((offset + length) / sec_size) * sec_size
         aligned_length = aligned_end - aligned_start
 
-        # Seek to aligned sector start
-        win32_seek(self._handle, aligned_start)
+        with self._io_lock:
+            if self._is_closed:
+                raise DeviceClosedError(f"Cannot read from closed device {self.device_path}")
+            # Seek to aligned sector start
+            win32_seek(self._handle, aligned_start)
+            # Read aligned block
+            raw_data = win32_read_file(self._handle, aligned_length)
 
-        # Read aligned block
-        raw_data = win32_read_file(self._handle, aligned_length)
         if len(raw_data) < aligned_length:
-            logger.warning(
-                "Short read on %s at 0x%X: requested %d bytes, got %d bytes",
-                self.device_path,
-                aligned_start,
-                aligned_length,
-                len(raw_data),
+            raise DeviceReadError(
+                f"Short read on {self.device_path} at 0x{aligned_start:X}: "
+                f"requested {aligned_length} bytes, got {len(raw_data)} bytes"
             )
 
         # Extract exact requested slice

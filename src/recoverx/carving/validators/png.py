@@ -134,7 +134,7 @@ class PngValidator(FormatValidator):
             if chunk_type == b"IEND":
                 total_file_size = current_offset - header_offset
                 status = (
-                    CandidateStatus.PREVIEW_VALIDATED
+                    CandidateStatus.STRUCTURE_VALIDATED
                     if has_idat
                     else CandidateStatus.SIGNATURE_MATCHED
                 )

@@ -2,7 +2,21 @@
 
 import struct
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Self
+
+_ILLEGAL_83_BYTES = frozenset(b'"*+,./:;<=>?[\\]|')
+
+
+def _is_valid_83_lead_byte(b: int) -> bool:
+    """Return True if byte ``b`` is a valid printable ASCII or OEM 8.3 lead character."""
+    if b == 0xE5 or b == 0xFF:
+        return False
+    if 0x21 <= b <= 0x7E:
+        if 0x61 <= b <= 0x7A:  # Lowercase ASCII is invalid in 8.3 short names
+            return False
+        return b not in _ILLEGAL_83_BYTES
+    return 0x80 <= b <= 0xFE
 
 
 def fat_lfn_checksum(short_name_11_bytes: bytes) -> int:
@@ -21,12 +35,17 @@ def fat_lfn_checksum(short_name_11_bytes: bytes) -> int:
 def verify_lfn_checksum_for_deleted_entry(raw_11_bytes: bytes, expected_chksum: int) -> int | None:
     """Find a candidate first byte for a deleted entry (0xE5) matching the LFN checksum.
 
+    Only accepts valid printable ASCII or OEM 8.3 filename lead characters (rejects
+    control characters, space, DEL, illegal 8.3 punctuation, lowercase ASCII, and 0xE5/0xFF).
+
     Returns:
-        The original first byte (0-255) if a unique or valid match exists, else None.
+        The original valid 8.3 first byte if matched, else None.
     """
     if len(raw_11_bytes) != 11:
         return None
     for b in range(256):
+        if not _is_valid_83_lead_byte(b):
+            continue
         candidate = bytes([b]) + raw_11_bytes[1:11]
         if fat_lfn_checksum(candidate) == expected_chksum:
             return b
@@ -52,6 +71,18 @@ def parse_fat_datetime(fat_date: int, fat_time: int) -> str | None:
         ):
             return None
         return f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}Z"
+    except Exception:
+        return None
+
+
+def fat_iso_to_epoch(iso_ts: str | None) -> float | None:
+    """Convert an ISO 8601 UTC timestamp string from parse_fat_datetime to epoch seconds."""
+    if not iso_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00")).astimezone(UTC)
+        epoch = dt.timestamp()
+        return epoch if epoch >= 0.0 else None
     except Exception:
         return None
 
@@ -163,29 +194,35 @@ class FatDirEntry:
 
         # LFN Reassembly and Checksum Verification
         reconstructed_lfn: str | None = None
-        if lfn_parts:
+        if lfn_parts and len(lfn_parts) <= 20:
             # LFN parts are encountered in reverse order: N .. 1
-            # Check if sequence is coherent (1 .. N)
             expected_chk = lfn_parts[0].checksum
-            # Check that all parts share the same checksum
             if all(p.checksum == expected_chk for p in lfn_parts):
-                chk_valid = False
-                if not is_deleted:
-                    chk_valid = fat_lfn_checksum(bytes(raw_name)) == expected_chk
-                else:
-                    # For deleted entry, check if any first byte produces this checksum
-                    matched_b = verify_lfn_checksum_for_deleted_entry(bytes(raw_name), expected_chk)
-                    chk_valid = matched_b is not None
+                seq_valid = False
+                ordered_parts: list[FatLfnPart] = []
+                if all(p.sequence_number > 0 for p in lfn_parts):
+                    expected_seq = list(range(1, len(lfn_parts) + 1))
+                    rev_parts = list(reversed(lfn_parts))
+                    if [p.sequence_number for p in rev_parts] == expected_seq and (
+                        is_deleted or lfn_parts[0].is_last
+                    ):
+                        seq_valid = True
+                        ordered_parts = rev_parts
+                elif is_deleted and all(p.sequence_number == 0 for p in lfn_parts):
+                    # Deleted LFN entries have their ordinal byte overwritten with 0xE5
+                    seq_valid = True
+                    ordered_parts = list(reversed(lfn_parts))
 
-                if chk_valid:
-                    # If all parts have explicit sequence numbers (> 0), sort by sequence.
-                    # Otherwise, since LFN parts appear on disk in reverse order (N down to 1),
-                    # reversing the collected list restores the original 1..N order.
-                    if all(p.sequence_number > 0 for p in lfn_parts):
-                        sorted_parts = sorted(lfn_parts, key=lambda p: p.sequence_number)
+                if seq_valid:
+                    if not is_deleted:
+                        chk_valid = fat_lfn_checksum(bytes(raw_name)) == expected_chk
                     else:
-                        sorted_parts = list(reversed(lfn_parts))
-                    reconstructed_lfn = "".join(p.name_chars for p in sorted_parts)
+                        chk_valid = (
+                            verify_lfn_checksum_for_deleted_entry(bytes(raw_name), expected_chk)
+                            is not None
+                        )
+                    if chk_valid:
+                        reconstructed_lfn = "".join(p.name_chars for p in ordered_parts)
 
         return cls(
             raw_name=bytes(raw_name),

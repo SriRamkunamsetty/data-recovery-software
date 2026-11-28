@@ -189,6 +189,17 @@ class NavRail(QWidget):
         """Return the navigation item at a row."""
         return self._items[row]
 
+    def count(self) -> int:
+        """Return the total number of navigation items."""
+        return len(self._items)
+
+    def find_row(self, text: str) -> int | None:
+        """Return the row index matching ``text``, or None when absent."""
+        for idx, it in enumerate(self._items):
+            if it.text() == text:
+                return idx
+        return None
+
     def currentRow(self) -> int:  # noqa: N802
         """Return the selected row."""
         return self._current

@@ -44,6 +44,10 @@ class FaultConfig:
     disconnect_after_bytes: int | None = None
     disconnect_at_offset: int | None = None
 
+    # Address aliasing (wraparound) & reported capacity simulation (M2)
+    alias_modulo_bytes: int | None = None
+    reported_size_bytes: int | None = None
+
 
 class FaultInjectionReader(ReadOnlyBlockDevice):
     """Wrapper around ReadOnlyBlockDevice simulating faulty hardware behaviors."""
@@ -70,6 +74,8 @@ class FaultInjectionReader(ReadOnlyBlockDevice):
 
     @property
     def size_bytes(self) -> int:
+        if self._config.reported_size_bytes is not None:
+            return self._config.reported_size_bytes
         return self._target.size_bytes
 
     @property
@@ -150,8 +156,27 @@ class FaultInjectionReader(ReadOnlyBlockDevice):
             if short_range.overlaps(offset, read_end):
                 effective_length = min(effective_length, max_bytes)
 
-        # 7. Delegate read to target
-        data = self._target.read_at(offset, effective_length)
+        # 7. Delegate read to target (with optional address-aliasing wraparound)
+        alias_mod = self._config.alias_modulo_bytes
+        if alias_mod is not None and alias_mod > 0:
+            chunks: list[bytes] = []
+            remaining = effective_length
+            cur_off = offset
+            while remaining > 0:
+                wrapped_off = cur_off % alias_mod
+                max_target = max(0, self._target.size_bytes - wrapped_off)
+                take = min(remaining, alias_mod - wrapped_off, max_target)
+                if take <= 0:
+                    break
+                part = self._target.read_at(wrapped_off, take)
+                chunks.append(part)
+                cur_off += len(part)
+                remaining -= len(part)
+                if len(part) < take:
+                    break
+            data = b"".join(chunks)
+        else:
+            data = self._target.read_at(offset, effective_length)
         self._total_bytes_read += len(data)
 
         # If byte limit threshold crossed during this read, trigger disconnect on subsequent reads

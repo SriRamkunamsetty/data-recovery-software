@@ -118,6 +118,10 @@ class RiffValidator(FormatValidator):
 
             chunk_id = chunk_hdr[:4]
             chunk_size = struct.unpack("<I", chunk_hdr[4:8])[0]
+            if not all(32 <= b <= 126 for b in chunk_id):
+                break
+            if curr_offset + 8 + chunk_size > limit_offset:
+                break
 
             if chunk_id == b"fmt ":
                 has_fmt = True
@@ -131,9 +135,14 @@ class RiffValidator(FormatValidator):
             chunks_walked += 1
             # Chunks in RIFF are word-aligned (padded to 2-byte boundary)
             padded_chunk_size = (chunk_size + 1) & ~1
-            curr_offset += 8 + padded_chunk_size
+            next_offset = curr_offset + 8 + padded_chunk_size
+            if next_offset > limit_offset and curr_offset + 8 + chunk_size == limit_offset:
+                next_offset = limit_offset
+            curr_offset = next_offset
 
-        is_complete = header_offset + total_file_size <= device.size_bytes
+        is_complete = (
+            header_offset + total_file_size <= device.size_bytes and curr_offset == limit_offset
+        )
         valid_structure = (
             (extension == "wav" and has_fmt and (has_data or chunks_walked >= 2))
             or (extension == "avi" and (has_hdrl or chunks_walked >= 2))
@@ -143,7 +152,7 @@ class RiffValidator(FormatValidator):
         type_str = riff_type.decode("ascii", errors="replace")
         if is_complete and valid_structure:
             return ValidationResult(
-                status=CandidateStatus.PREVIEW_VALIDATED,
+                status=CandidateStatus.STRUCTURE_VALIDATED,
                 size_bytes=total_file_size,
                 extension=extension,
                 notes=f"Complete {type_str} file ({chunks_walked} chunks, {total_file_size} bytes)",

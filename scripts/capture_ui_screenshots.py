@@ -1,41 +1,50 @@
 """Render and capture pixel-perfect PNG screenshots of all RecoverX UI pages and dialogs."""
 
+import argparse
+import contextlib
+import gc
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd()))
-
-# Support headless / offscreen rendering and crisp instant captures
-if "QT_QPA_PLATFORM" not in os.environ:
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-if "RECOVERX_REDUCE_MOTION" not in os.environ:
-    os.environ["RECOVERX_REDUCE_MOTION"] = "1"
-
-import contextlib
-
+from PySide6.QtCore import QThreadPool
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
 
-from recoverx.domain.candidate import RecoveryCandidate
-from recoverx.domain.enums import CandidateStatus, RecoverySourceMethod
-from recoverx.domain.scan import ScanProgress
-from recoverx.infrastructure.persistence.db import DatabaseManager
-from recoverx.infrastructure.storage.fixtures import SyntheticImageBuilder
-from recoverx.infrastructure.storage.resolver import FakeVolumeIdentityResolver
-from recoverx.presentation.design.fonts import configure_fonts
-from recoverx.presentation.dialogs.preview_dialog import FilePreviewDialog
-from recoverx.presentation.main_window import MainWindow
-from recoverx.presentation.theme import apply_theme
-from recoverx.services.device_triage_service import DeviceTriageService
-from recoverx.services.report_service import ReportService
-from recoverx.services.session_service import SessionService
+_ROOT_DIR = Path(__file__).resolve().parents[1]
+_SRC_DIR = _ROOT_DIR / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+if str(_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(_ROOT_DIR))
+
+from recoverx.domain.candidate import RecoveryCandidate  # noqa: E402
+from recoverx.domain.enums import (  # noqa: E402
+    AllocationState,
+    CandidateStatus,
+    RecoverySourceMethod,
+)
+from recoverx.domain.scan import ScanProgress  # noqa: E402
+from recoverx.infrastructure.persistence.db import DatabaseManager  # noqa: E402
+from recoverx.infrastructure.storage.fixtures import SyntheticImageBuilder  # noqa: E402
+from recoverx.infrastructure.storage.resolver import FakeVolumeIdentityResolver  # noqa: E402
+from recoverx.presentation.design.fonts import configure_fonts  # noqa: E402
+from recoverx.presentation.dialogs.preview_dialog import FilePreviewDialog  # noqa: E402
+from recoverx.presentation.main_window import MainWindow  # noqa: E402
+from recoverx.presentation.theme import apply_theme  # noqa: E402
+from recoverx.services.device_triage_service import DeviceTriageService  # noqa: E402
+from recoverx.services.report_service import ReportService  # noqa: E402
+from recoverx.services.session_service import SessionService  # noqa: E402
 
 
-def capture_screenshots(output_dir: Path) -> list[Path]:
+def capture_screenshots(output_dir: Path, *, sync_website: bool = False) -> list[Path]:
+    """Render each RecoverX page offscreen and save PNG screenshots to output_dir."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("RECOVERX_REDUCE_MOTION", "1")
     output_dir.mkdir(parents=True, exist_ok=True)
-    app = QApplication.instance() or QApplication(sys.argv)
+    existing_app = QApplication.instance()
+    app = existing_app if isinstance(existing_app, QApplication) else QApplication(sys.argv)
 
     # Preload Windows TrueType fonts so offscreen platform renders real text
     for fp in [
@@ -86,7 +95,7 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
                 dest = output_dir / f"{name}.png"
                 pix.save(str(dest), "PNG")
                 web_dest = Path("website/assets") / f"{name}.png"
-                if web_dest.parent.exists():
+                if sync_website and web_dest.parent.exists():
                     pix.save(str(web_dest), "PNG")
                 print(f"Captured {dest.name}")
                 captured_files.append(dest)
@@ -111,7 +120,7 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
             win.scan_progress_page.reset()
             win.scan_progress_page.update_progress(
                 ScanProgress(
-                    phase="Carving: Scanning clusters for file signatures...",
+                    phase="carving",
                     bytes_scanned=1024 * 1024 * 42,
                     total_bytes=1024 * 1024 * 64,
                     elapsed_seconds=4.2,
@@ -132,9 +141,10 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
                     size_bytes=142850,
                     filename="DCIM_0042.JPG",
                     extension="jpg",
-                    status=CandidateStatus.PREVIEW_VALIDATED,
+                    status=CandidateStatus.STRUCTURE_VALIDATED,
                     relative_path="Photos/DCIM_0042.JPG",
                     source_method=RecoverySourceMethod.METADATA,
+                    allocation_state=AllocationState.DELETED_CHAIN_ASSUMED,
                     sha256_hash="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                     notes="Recovered via exFAT entry set; valid JPEG markers",
                 ),
@@ -147,6 +157,7 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
                     status=CandidateStatus.METADATA_RECOVERED,
                     relative_path="Documents/Quarterly_Financials.xlsx",
                     source_method=RecoverySourceMethod.METADATA,
+                    allocation_state=AllocationState.DELETED_CHAIN_ASSUMED,
                     sha256_hash="a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
                     notes="Recovered via FAT32 LFN; unallocated contiguous chain",
                 ),
@@ -158,7 +169,8 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
                     extension="pdf",
                     status=CandidateStatus.SIGNATURE_MATCHED,
                     relative_path="",
-                    source_method=RecoverySourceMethod.CARVED,
+                    source_method=RecoverySourceMethod.CARVING,
+                    allocation_state=AllocationState.UNALLOCATED,
                     sha256_hash="5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
                     notes="Carved PDF (%PDF-1.4); startxref and %%EOF verified",
                 ),
@@ -168,9 +180,10 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
                     size_bytes=81920,
                     filename="customers.sqlite",
                     extension="sqlite",
-                    status=CandidateStatus.PREVIEW_VALIDATED,
+                    status=CandidateStatus.STRUCTURE_VALIDATED,
                     relative_path="Databases/customers.sqlite",
                     source_method=RecoverySourceMethod.METADATA,
+                    allocation_state=AllocationState.DELETED_CHAIN_ASSUMED,
                     sha256_hash="4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
                     notes="SQLite 3 database; schema verified",
                 ),
@@ -180,9 +193,11 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
                     size_bytes=4096,
                     filename="Notes_Corrupt.txt",
                     extension="txt",
-                    status=CandidateStatus.OVERWRITTEN,
+                    status=CandidateStatus.UNVERIFIED,
                     relative_path="Notes_Corrupt.txt",
                     source_method=RecoverySourceMethod.METADATA,
+                    allocation_state=AllocationState.OVERWRITTEN,
+                    status_reason="Clusters reallocated in allocation bitmap",
                     sha256_hash=None,
                     notes="Clusters reallocated in allocation bitmap; marked overwritten",
                 ),
@@ -192,6 +207,7 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
 
             # 6. Reports Page
             win._navigate_to(5)
+            assert win.device_page.current_reader is not None
             sess = session_service.create_session(
                 source_path=str(sample_img),
                 source_device=win.device_page.current_reader,
@@ -244,19 +260,40 @@ def capture_screenshots(output_dir: Path) -> list[Path]:
             except Exception:
                 pass
             win.close()
+            win.deleteLater()
             with contextlib.suppress(Exception):
                 db_mgr.close()
+            QThreadPool.globalInstance().waitForDone(5000)
+            app.processEvents()
+            gc.collect()
             app.processEvents()
 
     return captured_files
 
 
-if __name__ == "__main__":
-    out = (
-        Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else Path(
-            r"C:\Users\moksh\.gemini\antigravity\brain\a5540785-9d40-49c1-941d-f867b1a68544\ui_screenshots"
-        )
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Capture RecoverX UI screenshots offscreen.")
+    parser.add_argument(
+        "out_pos",
+        nargs="?",
+        default=None,
+        help="Optional output directory (positional).",
     )
-    capture_screenshots(out)
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Output directory for captured PNG screenshots (default: ./artifacts/ui_screenshots).",
+    )
+    parser.add_argument(
+        "--sync-website",
+        action="store_true",
+        help="Also copy rendered PNGs into website/assets/ if that directory exists.",
+    )
+    args = parser.parse_args()
+    out_dir = Path(args.out or args.out_pos or "artifacts/ui_screenshots")
+    capture_screenshots(out_dir, sync_website=args.sync_website)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

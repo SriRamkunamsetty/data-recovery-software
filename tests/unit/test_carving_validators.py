@@ -1,5 +1,9 @@
 """Unit tests for individual format validators."""
 
+import hashlib
+import io
+import struct
+import zipfile
 from pathlib import Path
 
 from recoverx.carving.validators.jpeg import JpegValidator
@@ -9,6 +13,7 @@ from recoverx.carving.validators.zip_ooxml import ZipValidator
 from recoverx.domain.enums import CandidateStatus
 from recoverx.infrastructure.storage.fixtures import SyntheticImageBuilder
 from recoverx.infrastructure.storage.image import DiskImageReader
+from recoverx.infrastructure.storage.memory import MemoryBlockDevice
 from tests.fixtures.sample_files import (
     create_jpeg_with_exif_thumbnail,
     create_minimal_docx,
@@ -32,7 +37,7 @@ class TestJpegValidator:
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=1024)
 
-            assert result.status == CandidateStatus.PREVIEW_VALIDATED
+            assert result.status == CandidateStatus.STRUCTURE_VALIDATED
             assert result.size_bytes == len(jpeg_bytes)
             assert result.extension == "jpg"
             assert result.sha256 is not None
@@ -47,7 +52,7 @@ class TestJpegValidator:
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=2048)
 
-            assert result.status == CandidateStatus.PREVIEW_VALIDATED
+            assert result.status == CandidateStatus.STRUCTURE_VALIDATED
             assert result.size_bytes == len(jpeg_bytes)
             # Embedded thumbnail range must be captured for carving scanner deduplication
             assert len(result.inner_ranges_to_skip) > 0
@@ -64,6 +69,49 @@ class TestJpegValidator:
             result = validator.validate(reader, header_offset=512)
             assert result.status == CandidateStatus.TRUNCATED
 
+    def test_progressive_multiscan_jpeg(self) -> None:
+        """Progressive/multi-scan JPEG with post-SOS DHT/DQT/DRI/APPn/COM/SOS reaches EOI."""
+        buf = bytearray()
+        buf.extend(b"\xff\xd8")  # SOI
+        # SOF2 (Progressive DCT)
+        buf.extend(b"\xff\xc2" + struct.pack(">H", 11) + b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+        # Scan 1 SOS + entropy
+        buf.extend(b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x01\x00\x00\x3f\x00")
+        buf.extend(b"\x11\x22\xff\x00\x33")
+        # Inter-scan DHT, DQT, DRI, APP2, COM before Scan 2
+        buf.extend(b"\xff\xc4" + struct.pack(">H", 6) + b"\x00\x00\x00\x00")
+        buf.extend(b"\xff\xdb" + struct.pack(">H", 6) + b"\x00\x10\x10\x10")
+        buf.extend(b"\xff\xdd" + struct.pack(">H", 4) + struct.pack(">H", 8))
+        buf.extend(b"\xff\xe2" + struct.pack(">H", 6) + b"ICC\x00")
+        buf.extend(b"\xff\xfe" + struct.pack(">H", 6) + b"note")
+        # Scan 2 SOS + entropy + fill FF + EOI
+        buf.extend(b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x01\x00\x00\x3f\x00")
+        buf.extend(b"\x44\x55\xff\xd0\x66\xff\xff\xd9")
+
+        jpeg_bytes = bytes(buf)
+        dev = MemoryBlockDevice(jpeg_bytes + b"\x00" * 512)
+        res = JpegValidator().validate(dev, header_offset=0)
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
+        assert res.size_bytes == len(jpeg_bytes)
+        assert res.sha256 == hashlib.sha256(jpeg_bytes).hexdigest()
+
+    def test_trailing_0xff_at_max_len_does_not_hang(self) -> None:
+        """Trailing 0xFF at max_len - 1 in _scan_entropy_data terminates immediately."""
+        payload = (
+            b"\xff\xd8"
+            + b"\xff\xc0"
+            + struct.pack(">H", 11)
+            + b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+            + b"\xff\xda"
+            + struct.pack(">H", 8)
+            + b"\x01\x01\x00\x00\x3f\x00"
+            + b"\x12\x34\xff"
+        )
+        dev = MemoryBlockDevice(payload)
+        res = JpegValidator().validate(dev, header_offset=0, max_search_bytes=len(payload))
+        assert res.status == CandidateStatus.TRUNCATED
+        assert res.size_bytes == len(payload)
+
 
 class TestPngValidator:
     """Validate PngValidator behavior on clean, CRC-corrupted, and truncated streams."""
@@ -77,7 +125,7 @@ class TestPngValidator:
         validator = PngValidator()
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=512)
-            assert result.status == CandidateStatus.PREVIEW_VALIDATED
+            assert result.status == CandidateStatus.STRUCTURE_VALIDATED
             assert result.size_bytes == len(png_bytes)
             assert result.extension == "png"
 
@@ -119,7 +167,7 @@ class TestPdfValidator:
         validator = PdfValidator()
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=1024)
-            assert result.status == CandidateStatus.PREVIEW_VALIDATED
+            assert result.status == CandidateStatus.STRUCTURE_VALIDATED
             assert result.extension == "pdf"
 
     def test_truncated_pdf_missing_eof(self, tmp_path: Path) -> None:
@@ -132,6 +180,46 @@ class TestPdfValidator:
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=1024)
             assert result.status == CandidateStatus.TRUNCATED
+
+    def test_two_distinct_pdfs_not_swallowed(self) -> None:
+        """Validating first PDF stops cleanly instead of swallowing a second PDF in window."""
+        pdf1 = create_minimal_pdf()
+        pdf2 = create_minimal_pdf()
+        image = pdf1 + (b"\x00" * 4096) + pdf2
+        dev = MemoryBlockDevice(image)
+
+        res1 = PdfValidator().validate(dev, header_offset=0)
+        assert res1.status == CandidateStatus.STRUCTURE_VALIDATED
+        assert res1.size_bytes == len(pdf1)
+        assert res1.sha256 == hashlib.sha256(pdf1).hexdigest()
+
+        # Also verify back-to-back PDFs with zero gap
+        dev_adj = MemoryBlockDevice(pdf1 + pdf2)
+        res_adj = PdfValidator().validate(dev_adj, header_offset=0)
+        assert res_adj.status == CandidateStatus.STRUCTURE_VALIDATED
+        assert res_adj.size_bytes == len(pdf1)
+
+        # Truncated PDF1 immediately before PDF2 must not claim PDF2's %%EOF
+        trunc_pdf1 = pdf1[:50]
+        dev_trunc = MemoryBlockDevice(trunc_pdf1 + pdf2)
+        res_trunc = PdfValidator().validate(dev_trunc, header_offset=0)
+        assert res_trunc.status == CandidateStatus.TRUNCATED
+        assert res_trunc.size_bytes == len(trunc_pdf1)
+
+    def test_pdf_incremental_update_included(self) -> None:
+        """Incremental update with /Prev, xref, and second %%EOF is included in size."""
+        base_pdf = create_minimal_pdf()
+        update = (
+            b"3 0 obj\n<< /Info (updated) >>\nendobj\n"
+            b"xref\n3 1\n0000000250 00000 n \n"
+            b"trailer\n<< /Size 4 /Prev 115 /Root 1 0 R >>\n"
+            b"startxref\n290\n%%EOF\n"
+        )
+        full_pdf = base_pdf + update
+        dev = MemoryBlockDevice(full_pdf + b"\x00" * 1024)
+        res = PdfValidator().validate(dev, header_offset=0)
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
+        assert res.size_bytes == len(full_pdf)
 
 
 class TestZipAndOfficeValidator:
@@ -146,7 +234,7 @@ class TestZipAndOfficeValidator:
         validator = ZipValidator()
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=2048)
-            assert result.status == CandidateStatus.PREVIEW_VALIDATED
+            assert result.status == CandidateStatus.STRUCTURE_VALIDATED
             assert result.extension == "zip"
 
     def test_valid_docx_classification(self, tmp_path: Path) -> None:
@@ -158,7 +246,7 @@ class TestZipAndOfficeValidator:
         validator = ZipValidator()
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=4096)
-            assert result.status == CandidateStatus.PREVIEW_VALIDATED
+            assert result.status == CandidateStatus.STRUCTURE_VALIDATED
             assert result.extension == "docx"
 
     def test_truncated_zip_missing_eocd(self, tmp_path: Path) -> None:
@@ -171,3 +259,90 @@ class TestZipAndOfficeValidator:
         with DiskImageReader(manifest.image_path) as reader:
             result = validator.validate(reader, header_offset=1024)
             assert result.status == CandidateStatus.TRUNCATED
+
+    def test_opendocument_epub_vsdx_xps_classification(self) -> None:
+        """ODT/ODS/ODP, EPUB, VSDX, and XPS are classified distinctly without forcing DOCX."""
+        cases = [
+            (
+                "odt",
+                [
+                    ("mimetype", "application/vnd.oasis.opendocument.text", zipfile.ZIP_STORED),
+                    ("content.xml", "<office:document-content/>", zipfile.ZIP_DEFLATED),
+                ],
+            ),
+            (
+                "ods",
+                [
+                    (
+                        "mimetype",
+                        "application/vnd.oasis.opendocument.spreadsheet",
+                        zipfile.ZIP_STORED,
+                    ),
+                    ("content.xml", "<office:document-content/>", zipfile.ZIP_DEFLATED),
+                ],
+            ),
+            (
+                "odp",
+                [
+                    (
+                        "mimetype",
+                        "application/vnd.oasis.opendocument.presentation",
+                        zipfile.ZIP_STORED,
+                    ),
+                    ("content.xml", "<office:document-content/>", zipfile.ZIP_DEFLATED),
+                ],
+            ),
+            (
+                "epub",
+                [
+                    ("mimetype", "application/epub+zip", zipfile.ZIP_STORED),
+                    ("META-INF/container.xml", "<container/>", zipfile.ZIP_DEFLATED),
+                ],
+            ),
+            (
+                "vsdx",
+                [
+                    ("[Content_Types].xml", "<Types/>", zipfile.ZIP_DEFLATED),
+                    ("visio/document.xml", "<VisioDocument/>", zipfile.ZIP_DEFLATED),
+                ],
+            ),
+            (
+                "xps",
+                [
+                    ("[Content_Types].xml", "<Types/>", zipfile.ZIP_DEFLATED),
+                    (
+                        "FixedDocumentSequence.fdseq",
+                        "<FixedDocumentSequence/>",
+                        zipfile.ZIP_DEFLATED,
+                    ),
+                ],
+            ),
+        ]
+        for expected_ext, entries in cases:
+            bio = io.BytesIO()
+            with zipfile.ZipFile(bio, "w") as zf:
+                for name, body, comp in entries:
+                    zf.writestr(name, body, compress_type=comp)
+            raw = bio.getvalue()
+            dev = MemoryBlockDevice(raw + b"\x00" * 512)
+            res = ZipValidator().validate(dev, header_offset=0)
+            assert res.status == CandidateStatus.STRUCTURE_VALIDATED
+            assert res.extension == expected_ext
+            assert res.size_bytes == len(raw)
+
+    def test_truncated_zip_does_not_attach_to_later_eocd(self) -> None:
+        """Truncated ZIP must not attach to an unrelated later PK\\x05\\x06 across empty sectors."""
+        zip1_trunc = create_minimal_zip()[:40]
+        zip2 = create_minimal_zip()
+        image = zip1_trunc + (b"\x00" * 8192) + zip2
+        dev = MemoryBlockDevice(image)
+
+        res1 = ZipValidator().validate(dev, header_offset=0)
+        assert res1.status == CandidateStatus.TRUNCATED
+
+        # Validating zip1 when both zip1 and zip2 exist returns exact zip1 size
+        zip1 = create_minimal_zip()
+        dev_both = MemoryBlockDevice(zip1 + (b"\x00" * 4096) + zip2)
+        res_both = ZipValidator().validate(dev_both, header_offset=0)
+        assert res_both.status == CandidateStatus.STRUCTURE_VALIDATED
+        assert res_both.size_bytes == len(zip1)

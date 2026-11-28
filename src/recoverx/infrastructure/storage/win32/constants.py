@@ -89,13 +89,19 @@ ERROR_IO_PENDING = 997
 ERROR_DEVICE_NOT_CONNECTED = 1167
 ERROR_MORE_DATA = 234
 
-# Named Pipe constants
+# Named Pipe & SQOS constants
 PIPE_ACCESS_DUPLEX = 0x00000003
+FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
+PIPE_TYPE_BYTE = 0x00000000
+PIPE_READMODE_BYTE = 0x00000000
 PIPE_TYPE_MESSAGE = 0x00000004
 PIPE_READMODE_MESSAGE = 0x00000002
 PIPE_WAIT = 0x00000000
+PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 PIPE_UNLIMITED_INSTANCES = 255
 NMPWAIT_USE_DEFAULT_WAIT = 0
+SECURITY_SQOS_PRESENT = 0x00100000
+SECURITY_ANONYMOUS = 0x00000000
 
 
 # ctypes Structures
@@ -195,6 +201,20 @@ class VOLUME_DISK_EXTENTS(ctypes.Structure):
         ("NumberOfDiskExtents", ctypes.c_uint32),
         ("Extents", DISK_EXTENT * 8),
     ]
+
+
+def make_volume_disk_extents_type(num_extents: int) -> type[ctypes.Structure]:
+    """Create a VOLUME_DISK_EXTENTS ctypes Structure sized for `num_extents`."""
+    if num_extents <= 0:
+        raise ValueError(f"num_extents must be positive: {num_extents}")
+
+    class _DynamicVolumeDiskExtents(ctypes.Structure):
+        _fields_ = [
+            ("NumberOfDiskExtents", ctypes.c_uint32),
+            ("Extents", DISK_EXTENT * num_extents),
+        ]
+
+    return _DynamicVolumeDiskExtents
 
 
 class OVERLAPPED(ctypes.Structure):

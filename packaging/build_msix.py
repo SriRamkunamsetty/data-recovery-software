@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+_VERSION = "1.0.0"
+
 
 def find_makeappx() -> str | None:
     candidates = [
@@ -16,8 +18,7 @@ def find_makeappx() -> str | None:
         if os.path.exists(c):
             return c
     # Fallback to PATH search
-    which = shutil.which("makeappx.exe")
-    return which
+    return shutil.which("makeappx.exe")
 
 
 def build_msix_package(project_root: Path) -> Path | None:
@@ -44,12 +45,12 @@ def build_msix_package(project_root: Path) -> Path | None:
     manifest_src = project_root / "packaging" / "AppxManifest.xml"
     shutil.copy2(manifest_src, layout_dir / "AppxManifest.xml")
 
-    # Copy Assets
+    # Copy Assets (run generate_store_assets.py first if msix_assets is absent)
     assets_src = project_root / "packaging" / "msix_assets"
     assets_dest = layout_dir / "Assets"
     shutil.copytree(assets_src, assets_dest, dirs_exist_ok=True)
 
-    msix_output = project_root / "dist" / "RecoverX-v0.1.0-Store.msix"
+    msix_output = project_root / "dist" / f"RecoverX-v{_VERSION}-Store.msix"
     if msix_output.exists():
         msix_output.unlink()
 
@@ -68,9 +69,8 @@ def build_msix_package(project_root: Path) -> Path | None:
         size_mb = msix_output.stat().st_size / (1024 * 1024)
         print(f"SUCCESS: Microsoft Store package created: {msix_output.name} ({size_mb:.2f} MB)")
         return msix_output
-    else:
-        print(f"Error packing MSIX, code {res.returncode}")
-        return None
+    print(f"Error packing MSIX, code {res.returncode}")
+    return None
 
 
 if __name__ == "__main__":

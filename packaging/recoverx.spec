@@ -4,19 +4,24 @@
 Requirements:
 - onedir mode: preserves dynamically linked Qt libraries to comply with LGPLv3 (ADR 002 & ADR 018).
 - Bundles full application dependencies and subpackages.
-- Bundles application icons, manifest, and Windows PE version info.
+- Bundles application icons, manifest, capabilities table, and Windows PE version info.
 """
 
 import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
-root_dir = Path.cwd()
+root_dir = Path(SPECPATH).resolve().parent if "SPECPATH" in globals() else Path.cwd()
+src_dir = root_dir / "src"
+if str(src_dir) not in sys.path:
+    sys.path.insert(0, str(src_dir))
 
 # Collect all recoverx submodules and data files
 hidden_imports = collect_submodules("recoverx")
 hidden_imports.extend([
+    "recoverx.carving.validators.sevenzip",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtSvg",
@@ -27,6 +32,9 @@ hidden_imports.extend([
     "ctypes",
     "ctypes.wintypes",
 ])
+if (src_dir / "recoverx" / "presentation" / "pages" / "imaging_page.py").exists():
+    hidden_imports.append("recoverx.presentation.pages.imaging_page")
+hidden_imports = sorted(set(hidden_imports))
 
 datas = [
     (str(root_dir / "assets" / "icon.png"), "assets"),
@@ -38,8 +46,8 @@ datas = [
 
 # Analysis
 a = Analysis(
-    [str(root_dir / "src" / "recoverx" / "cli.py")],
-    pathex=[str(root_dir / "src")],
+    [str(src_dir / "recoverx" / "cli.py")],
+    pathex=[str(src_dir)],
     binaries=[],
     datas=datas,
     hiddenimports=hidden_imports,

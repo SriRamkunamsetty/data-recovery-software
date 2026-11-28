@@ -67,3 +67,18 @@ def test_image_hash_snapshot_detects_truncation(tmp_path: Path) -> None:
 
     with pytest.raises(AssertionError, match="Image size modified"):
         snapshot.verify_unchanged()
+
+
+def test_synthetic_image_builder_nonzero_fill_byte_fills_entire_image(tmp_path: Path) -> None:
+    """Non-zero fill_byte fills every unallocated byte, not just the final byte."""
+    builder = SyntheticImageBuilder(total_size_bytes=5000, fill_byte=b"\xaa")
+    builder.add_file("payload.bin", b"HELLO", offset=100)
+    out_file = tmp_path / "filled.img"
+    manifest = builder.build(out_file)
+
+    assert manifest.total_size_bytes == 5000
+    raw = out_file.read_bytes()
+    assert len(raw) == 5000
+    assert raw[:100] == b"\xaa" * 100
+    assert raw[100:105] == b"HELLO"
+    assert raw[105:] == b"\xaa" * (5000 - 105)

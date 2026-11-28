@@ -2,6 +2,7 @@
 
 import struct
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 
 def exfat_entry_set_checksum(entry_set_bytes: bytes) -> int:
@@ -42,6 +43,18 @@ def parse_exfat_timestamp(ts_32: int) -> str | None:
         return None
 
 
+def exfat_iso_to_epoch(iso_ts: str | None) -> float | None:
+    """Convert an ISO 8601 UTC timestamp string from parse_exfat_timestamp to epoch seconds."""
+    if not iso_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00")).astimezone(UTC)
+        epoch = dt.timestamp()
+        return epoch if epoch >= 0.0 else None
+    except Exception:
+        return None
+
+
 @dataclass(slots=True)
 class ExFatFileEntrySet:
     """A complete exFAT file or directory entry set (File, Stream Extension, and Name entries)."""
@@ -55,6 +68,7 @@ class ExFatFileEntrySet:
     is_checksum_valid: bool
     created_timestamp: str | None = None
     modified_timestamp: str | None = None
+    valid_data_length: int | None = None
 
     @classmethod
     def parse_from_entries(cls, raw_entries: list[bytes]) -> "ExFatFileEntrySet | None":
@@ -102,10 +116,14 @@ class ExFatFileEntrySet:
         no_fat_chain = bool(gen_flags & 0x02)
         name_length = stream[3]
 
+        (raw_vdl,) = struct.unpack_from("<Q", stream, 8)
         (first_cluster,) = struct.unpack_from("<I", stream, 20)
         (file_size,) = struct.unpack_from("<Q", stream, 24)
         if is_directory:
             file_size = 0
+            valid_data_length = 0
+        else:
+            valid_data_length = min(raw_vdl, file_size)
 
         # File Name Entries (Entries 2..N)
         name_chars: list[str] = []
@@ -142,4 +160,5 @@ class ExFatFileEntrySet:
             is_checksum_valid=is_valid_chk,
             created_timestamp=create_ts,
             modified_timestamp=mod_ts,
+            valid_data_length=valid_data_length,
         )

@@ -11,6 +11,7 @@ from recoverx.carving.validators.mp3 import Mp3Validator
 from recoverx.carving.validators.pdf import PdfValidator
 from recoverx.carving.validators.png import PngValidator
 from recoverx.carving.validators.riff import RiffValidator
+from recoverx.carving.validators.sevenzip import SevenZipValidator
 from recoverx.carving.validators.sqlite import SqliteValidator
 from recoverx.carving.validators.tiff_raw import TiffRawValidator
 from recoverx.carving.validators.zip_ooxml import ZipValidator
@@ -66,9 +67,30 @@ class SignatureRegistry:
             # Handle aliases
             if ext in ("jpg", "jpeg") and fmt_lower == "jpeg":
                 return sig.validator
-            if ext in ("zip", "docx", "xlsx", "pptx") and fmt_lower in ("zip", "ooxml"):
+            if ext in (
+                "zip",
+                "docx",
+                "xlsx",
+                "pptx",
+                "vsdx",
+                "xps",
+                "epub",
+                "odt",
+                "ods",
+                "odp",
+            ) and fmt_lower in (
+                "zip",
+                "ooxml",
+                "zip/office",
+            ):
                 return sig.validator
-            if ext in ("mp4", "mov", "m4a", "heic") and fmt_lower in ("mp4", "mov", "heic"):
+            if ext in ("mp4", "mov", "m4a", "heic", "avif", "cr3") and fmt_lower in (
+                "mp4",
+                "mov",
+                "heic",
+                "avif",
+                "cr3",
+            ):
                 return sig.validator
             if ext in ("wav", "avi", "webp") and fmt_lower in ("wav", "avi"):
                 return sig.validator
@@ -88,13 +110,18 @@ class SignatureRegistry:
         reg.register(b"%PDF-", PdfValidator())
         reg.register(b"PK\x03\x04", ZipValidator())
 
-        # Second set (M11 - SD cards, cameras, and multimedia)
+        # Second set (M11 - SD cards, cameras, archives, and multimedia)
         reg.register(b"ftyp", IsoBmffValidator("MP4"), magic_offset=4)
         reg.register(b"GIF8", GifValidator())
         reg.register(b"BM", BmpValidator())
         reg.register(b"RIFF", RiffValidator("WAV"))
-        reg.register(b"ID3", Mp3Validator())
+        mp3_validator = Mp3Validator()
+        reg.register(b"ID3", mp3_validator)
+        reg.register(b"\xff\xfb", mp3_validator)
+        reg.register(b"\xff\xf3", mp3_validator)
+        reg.register(b"\xff\xf2", mp3_validator)
         reg.register(b"II*\x00", TiffRawValidator("RAW"))
         reg.register(b"MM\x00*", TiffRawValidator("RAW"))
         reg.register(b"SQLite format 3\x00", SqliteValidator())
+        reg.register(b"7z\xbc\xaf'\x1c", SevenZipValidator())
         return reg

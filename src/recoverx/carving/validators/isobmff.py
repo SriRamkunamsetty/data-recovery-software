@@ -1,4 +1,4 @@
-"""ISO Base Media File Format validator for MP4, MOV, and HEIC files."""
+"""ISO Base Media File Format validator for MP4, MOV, HEIC, AVIF, and CR3 files."""
 
 import struct
 
@@ -21,6 +21,13 @@ KNOWN_BOX_TYPES: frozenset[bytes] = frozenset(
         b"pdin",
         b"styp",
         b"prft",
+        b"moof",
+        b"mfra",
+        b"udta",
+        b"sidx",
+        b"emsg",
+        b"ssix",
+        b"cprt",
     ]
 )
 
@@ -34,12 +41,19 @@ HEIC_BRANDS: frozenset[bytes] = frozenset(
         b"msf1",
         b"hevc",
         b"hevx",
+        b"avif",
+        b"avis",
     ]
+)
+
+_AVIF_MAJOR_BRANDS: frozenset[bytes] = frozenset([b"avif", b"avis"])
+_HEIC_CODEC_BRANDS: frozenset[bytes] = frozenset(
+    [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"]
 )
 
 
 class IsoBmffValidator(FormatValidator):
-    """Structural validator for ISOBMFF containers (MP4, MOV, HEIC)."""
+    """Structural validator for ISOBMFF containers (MP4, MOV, HEIC, AVIF, CR3)."""
 
     def __init__(self, target_format: str = "MP4") -> None:
         self._target_format = target_format.upper()
@@ -52,6 +66,10 @@ class IsoBmffValidator(FormatValidator):
     def default_extension(self) -> str:
         if self._target_format == "HEIC":
             return "heic"
+        if self._target_format == "AVIF":
+            return "avif"
+        if self._target_format == "CR3":
+            return "cr3"
         if self._target_format == "MOV":
             return "mov"
         return "mp4"
@@ -77,7 +95,7 @@ class IsoBmffValidator(FormatValidator):
 
         # Read first box header (must be ftyp at header_offset)
         try:
-            head_bytes = device.read_at(header_offset, min(64, device.size_bytes - header_offset))
+            initial_hdr = device.read_at(header_offset, min(16, device.size_bytes - header_offset))
         except DeviceReadError:
             return ValidationResult(
                 status=CandidateStatus.TRUNCATED,
@@ -86,16 +104,16 @@ class IsoBmffValidator(FormatValidator):
                 notes="Read error reading initial box header",
             )
 
-        if len(head_bytes) < 8:
+        if len(initial_hdr) < 8:
             return ValidationResult(
                 status=CandidateStatus.TRUNCATED,
-                size_bytes=len(head_bytes),
+                size_bytes=len(initial_hdr),
                 extension=self.default_extension,
                 notes="Insufficient bytes for ISOBMFF header",
             )
 
-        first_size = struct.unpack(">I", head_bytes[:4])[0]
-        first_type = head_bytes[4:8]
+        first_size = struct.unpack(">I", initial_hdr[:4])[0]
+        first_type = initial_hdr[4:8]
         if first_type != b"ftyp" or first_size < 8:
             return ValidationResult(
                 status=CandidateStatus.SIGNATURE_MATCHED,
@@ -104,14 +122,33 @@ class IsoBmffValidator(FormatValidator):
                 notes=f"First box is not valid ftyp: {first_type!r}",
             )
 
+        # Read the full ftyp box (capped safely at 64 KiB)
+        ftyp_read_len = min(first_size, 65536, device.size_bytes - header_offset)
+        try:
+            head_bytes = device.read_at(header_offset, ftyp_read_len)
+        except DeviceReadError:
+            head_bytes = initial_hdr
+
         # Determine extension from ftyp brands
         extension = self.default_extension
         if len(head_bytes) >= 12:
             major_brand = head_bytes[8:12]
-            if major_brand in HEIC_BRANDS or any(
-                b in head_bytes[16:first_size] for b in HEIC_BRANDS
-            ):
-                extension = "heic"
+            compat_end = min(len(head_bytes), first_size)
+            compat_brands = [head_bytes[i : i + 4] for i in range(16, compat_end - 3, 4)]
+
+            if major_brand == b"crx " or b"crx " in compat_brands:
+                extension = "cr3"
+            elif major_brand in _AVIF_MAJOR_BRANDS:
+                extension = "avif"
+            elif major_brand in HEIC_BRANDS or any(b in HEIC_BRANDS for b in compat_brands):
+                if (
+                    any(b in _AVIF_MAJOR_BRANDS for b in compat_brands)
+                    and major_brand not in _HEIC_CODEC_BRANDS
+                    and not any(b in _HEIC_CODEC_BRANDS for b in compat_brands)
+                ):
+                    extension = "avif"
+                else:
+                    extension = "heic"
             elif major_brand == b"qt  ":
                 extension = "mov"
             elif major_brand == b"M4A ":
@@ -125,13 +162,19 @@ class IsoBmffValidator(FormatValidator):
         has_moov = False
         has_mdat = False
         has_meta = False
+        has_idat = False
         boxes_walked = 0
-        total_size = 0
+
+        def _is_complete_container() -> bool:
+            if extension in ("heic", "avif"):
+                return (has_meta and (has_mdat or has_idat)) or (has_moov and has_mdat)
+            return has_moov and has_mdat
 
         while curr_offset < limit_offset:
             bytes_left = limit_offset - curr_offset
             if bytes_left < 8:
-                # Incomplete box header at EOF -> Truncated
+                if _is_complete_container():
+                    break
                 total_size = curr_offset - header_offset + bytes_left
                 rel_off = curr_offset - header_offset
                 return ValidationResult(
@@ -144,10 +187,11 @@ class IsoBmffValidator(FormatValidator):
             try:
                 hdr = device.read_at(curr_offset, min(16, bytes_left))
             except DeviceReadError:
-                total_size = curr_offset - header_offset
+                if _is_complete_container():
+                    break
                 return ValidationResult(
                     status=CandidateStatus.TRUNCATED,
-                    size_bytes=total_size,
+                    size_bytes=curr_offset - header_offset,
                     extension=extension,
                     notes=f"Read error at relative offset {curr_offset - header_offset}",
                 )
@@ -157,8 +201,9 @@ class IsoBmffValidator(FormatValidator):
 
             hdr_size = 8
             if box_size == 1:
-                # 64-bit largesize
                 if len(hdr) < 16:
+                    if _is_complete_container():
+                        break
                     return ValidationResult(
                         status=CandidateStatus.TRUNCATED,
                         size_bytes=curr_offset - header_offset + len(hdr),
@@ -168,29 +213,21 @@ class IsoBmffValidator(FormatValidator):
                 box_size = struct.unpack(">Q", hdr[8:16])[0]
                 hdr_size = 16
             elif box_size == 0:
-                # Atom goes to end of file
                 box_size = bytes_left
 
             if box_size < hdr_size:
-                # Corrupt box size
                 break
 
-            # Check for non-ASCII or corrupt box type
             if not all(32 <= b <= 126 for b in box_type):
                 break
 
-            if box_type == b"moov":
-                has_moov = True
-            elif box_type == b"mdat":
-                has_mdat = True
-            elif box_type == b"meta":
-                has_meta = True
+            if boxes_walked > 0 and box_type == b"ftyp":
+                break
 
-            boxes_walked += 1
-            curr_offset += box_size
+            if _is_complete_container() and box_type not in KNOWN_BOX_TYPES:
+                break
 
-            # If curr_offset exceeded limit, file is truncated
-            if curr_offset > device.size_bytes:
+            if curr_offset + box_size > device.size_bytes:
                 b_name = box_type.decode("latin1", errors="replace")
                 return ValidationResult(
                     status=CandidateStatus.TRUNCATED,
@@ -199,29 +236,37 @@ class IsoBmffValidator(FormatValidator):
                     notes=f"Box {b_name} extends beyond device size",
                 )
 
-            # Heic files often only have ftyp + meta + mdat
-            if extension == "heic" and has_meta and has_mdat:
-                # HEIC container is structurally complete
-                total_size = curr_offset - header_offset
+            if curr_offset + box_size > limit_offset:
+                b_name = box_type.decode("latin1", errors="replace")
                 return ValidationResult(
-                    status=CandidateStatus.PREVIEW_VALIDATED,
-                    size_bytes=total_size,
+                    status=CandidateStatus.TRUNCATED,
+                    size_bytes=limit_offset - header_offset,
                     extension=extension,
-                    notes=f"Complete HEIC container ({boxes_walked} boxes)",
+                    notes=f"Box {b_name} extends beyond search limit",
                 )
 
-            # MP4/MOV files require both moov and mdat for full playback
-            if has_moov and has_mdat:
-                total_size = curr_offset - header_offset
-                return ValidationResult(
-                    status=CandidateStatus.PREVIEW_VALIDATED,
-                    size_bytes=total_size,
-                    extension=extension,
-                    notes=f"Complete ISOBMFF container ({boxes_walked} boxes, moov + mdat)",
-                )
+            if box_type == b"moov":
+                has_moov = True
+            elif box_type == b"mdat":
+                has_mdat = True
+            elif box_type == b"meta":
+                has_meta = True
+            elif box_type == b"idat":
+                has_idat = True
+
+            boxes_walked += 1
+            curr_offset += box_size
 
         total_size = curr_offset - header_offset
-        if boxes_walked > 0 and (has_moov or has_mdat or has_meta):
+        if _is_complete_container():
+            return ValidationResult(
+                status=CandidateStatus.STRUCTURE_VALIDATED,
+                size_bytes=total_size,
+                extension=extension,
+                notes=f"Complete {extension.upper()} container ({boxes_walked} boxes)",
+            )
+
+        if boxes_walked > 0 and (has_moov or has_mdat or has_meta or has_idat):
             return ValidationResult(
                 status=CandidateStatus.TRUNCATED,
                 size_bytes=max(total_size, 8),

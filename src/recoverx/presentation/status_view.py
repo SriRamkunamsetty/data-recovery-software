@@ -1,21 +1,16 @@
-"""Display labels and tones for candidate statuses (domain values are never altered here)."""
+"""Display labels and tones for factual candidate statuses matching docs/STATUSES.md."""
 
 from __future__ import annotations
 
 from recoverx.domain.enums import CandidateStatus
 
-# NOTE: the engine emits PREVIEW_VALIDATED after a *structure* walk, with no decoded preview.
-# The UI therefore shows it as "Structure validated" so it never claims more than was verified.
 _VIEW: dict[CandidateStatus, tuple[str, str]] = {
     CandidateStatus.METADATA_RECOVERED: ("Metadata recovered", "ok"),
     CandidateStatus.SIGNATURE_MATCHED: ("Signature matched", "primary"),
-    CandidateStatus.PREVIEW_VALIDATED: ("Structure validated", "accent"),
+    CandidateStatus.STRUCTURE_VALIDATED: ("Structure validated", "accent"),
+    CandidateStatus.PREVIEW_VALIDATED: ("Preview validated", "ok"),
     CandidateStatus.PARTIALLY_READABLE: ("Partially readable", "warn"),
     CandidateStatus.TRUNCATED: ("Truncated", "warn"),
-    CandidateStatus.CORRUPTED: ("Damaged", "bad"),
-    CandidateStatus.UNALLOCATED: ("Unallocated", "neutral"),
-    CandidateStatus.ALLOCATED: ("Active file", "neutral"),
-    CandidateStatus.OVERWRITTEN: ("Overwritten", "bad"),
     CandidateStatus.UNVERIFIED: ("Unverified", "neutral"),
     CandidateStatus.RECOVERY_FAILED: ("Recovery failed", "bad"),
 }

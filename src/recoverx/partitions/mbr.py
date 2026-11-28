@@ -95,6 +95,7 @@ class MbrTable:
     is_protective: bool
     entries: list[MbrPartitionEntry]
     notes: list[str] = field(default_factory=list)
+    is_hybrid: bool = False
 
     def to_partition_infos(self, sector_size: int = 512) -> list[PartitionInfo]:
         """Convert valid non-empty data partitions to domain PartitionInfo objects."""
@@ -195,6 +196,18 @@ class MbrParser:
 
         all_entries: list[MbrPartitionEntry] = list(primary_entries)
 
+        extra_primaries = [
+            e
+            for e in primary_entries
+            if not e.is_empty and e.partition_type != MBR_TYPE_PROTECTIVE_GPT
+        ]
+        is_hybrid = is_protective and len(extra_primaries) > 0
+        if is_hybrid:
+            notes.append(
+                "Hybrid MBR detected (0xEE protective entry alongside non-empty primary MBR "
+                "partitions); prefer GPT or verify non-overlapping partition ranges."
+            )
+
         # Parse Extended Boot Record (EBR) chains if present
         for entry in primary_entries:
             if entry.is_extended and entry.sector_count > 0:
@@ -206,6 +219,7 @@ class MbrParser:
             is_protective=is_protective,
             entries=all_entries,
             notes=notes,
+            is_hybrid=is_hybrid,
         )
 
     @classmethod

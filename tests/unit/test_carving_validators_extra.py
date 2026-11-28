@@ -1,18 +1,25 @@
 """Unit tests for second-set validators: MP4/MOV, HEIC, GIF, BMP, WAV/AVI, MP3, RAW, SQLite."""
 
+import hashlib
 import struct
+import zlib
 from pathlib import Path
 
+from recoverx.carving.registry import SignatureRegistry
+from recoverx.carving.scanner import CarvingScanner
 from recoverx.carving.validators.bmp import BmpValidator
 from recoverx.carving.validators.gif import GifValidator
 from recoverx.carving.validators.isobmff import IsoBmffValidator
 from recoverx.carving.validators.mp3 import Mp3Validator
 from recoverx.carving.validators.riff import RiffValidator
+from recoverx.carving.validators.sevenzip import SevenZipValidator
 from recoverx.carving.validators.sqlite import SqliteValidator
 from recoverx.carving.validators.tiff_raw import TiffRawValidator
+from recoverx.carving.validators.zip_ooxml import ZipValidator
 from recoverx.domain.enums import CandidateStatus
 from recoverx.infrastructure.storage.fixtures import SyntheticImageBuilder
 from recoverx.infrastructure.storage.image import DiskImageReader
+from recoverx.infrastructure.storage.memory import MemoryBlockDevice
 
 # ---------------------------------------------------------------------------
 # Synthetic test builders for second-set file formats
@@ -171,7 +178,7 @@ def test_isobmff_validator_mp4_complete(tmp_path: Path) -> None:
     validator = IsoBmffValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=512)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "mp4"
         assert res.size_bytes == len(mp4_bytes)
 
@@ -186,7 +193,7 @@ def test_isobmff_validator_heic(tmp_path: Path) -> None:
     validator = IsoBmffValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=256)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "heic"
         assert res.size_bytes == len(heic_bytes)
 
@@ -215,7 +222,7 @@ def test_gif_validator_valid_gif89a(tmp_path: Path) -> None:
     validator = GifValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=128)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "gif"
         assert res.size_bytes == len(gif_bytes)
 
@@ -243,7 +250,7 @@ def test_bmp_validator_valid(tmp_path: Path) -> None:
     validator = BmpValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=256)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "bmp"
         assert res.size_bytes == len(bmp_bytes)
 
@@ -272,7 +279,7 @@ def test_riff_validator_wav(tmp_path: Path) -> None:
     validator = RiffValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=512)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "wav"
         assert res.size_bytes == len(wav_bytes)
 
@@ -287,7 +294,7 @@ def test_riff_validator_avi(tmp_path: Path) -> None:
     validator = RiffValidator("AVI")
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=256)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "avi"
         assert res.size_bytes == len(avi_bytes)
 
@@ -302,7 +309,7 @@ def test_mp3_validator_valid_chain(tmp_path: Path) -> None:
     validator = Mp3Validator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=1024)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "mp3"
         assert res.size_bytes == len(mp3_bytes)
 
@@ -317,7 +324,7 @@ def test_tiff_raw_validator_valid(tmp_path: Path) -> None:
     validator = TiffRawValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=512)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "tif"
         assert res.size_bytes == len(tiff_bytes)
 
@@ -332,7 +339,7 @@ def test_sqlite_validator_valid(tmp_path: Path) -> None:
     validator = SqliteValidator()
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=2048)
-        assert res.status == CandidateStatus.PREVIEW_VALIDATED
+        assert res.status == CandidateStatus.STRUCTURE_VALIDATED
         assert res.extension == "sqlite"
         assert res.size_bytes == len(sqlite_bytes)
 
@@ -350,3 +357,204 @@ def test_sqlite_validator_truncated(tmp_path: Path) -> None:
     with DiskImageReader(manifest.image_path) as reader:
         res = validator.validate(reader, header_offset=128)
         assert res.status == CandidateStatus.TRUNCATED
+
+
+def test_sqlite_exact_100_bytes_and_oversized_max_search() -> None:
+    """SQLite exact 100-byte header must not raise IndexError; oversized DB returns TRUNCATED."""
+    raw = create_minimal_sqlite(page_size=4096, page_count=10)
+    # Exact 100 bytes at header_offset=0
+    dev_100 = MemoryBlockDevice(raw[:100])
+    res_100 = SqliteValidator().validate(dev_100, header_offset=0)
+    assert res_100.status == CandidateStatus.TRUNCATED
+    assert res_100.size_bytes == 100
+
+    # Declared 4096 * 10 = 40960 > max_search_bytes = 8192 -> must return TRUNCATED
+    dev_full = MemoryBlockDevice(raw)
+    res_capped = SqliteValidator().validate(dev_full, header_offset=0, max_search_bytes=8192)
+    assert res_capped.status == CandidateStatus.TRUNCATED
+
+
+def test_sevenzip_validator_and_registry() -> None:
+    """SevenZipValidator validates CRCs, bounds, SHA-256, and registers new formats."""
+    body = b"\xab" * 32
+    next_hdr = b"\x01\x04\x06\x00\x23\x03\x01\x01"
+    next_crc = zlib.crc32(next_hdr) & 0xFFFFFFFF
+    start_hdr = struct.pack("<QQI", len(body), len(next_hdr), next_crc)
+    start_crc = zlib.crc32(start_hdr) & 0xFFFFFFFF
+    archive = (
+        b"7z\xbc\xaf'\x1c" + struct.pack("<BBI", 0, 4, start_crc) + start_hdr + body + next_hdr
+    )
+
+    dev = MemoryBlockDevice(archive + b"\x00" * 512)
+    res = SevenZipValidator().validate(dev, header_offset=0)
+    assert res.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res.extension == "7z"
+    assert res.size_bytes == len(archive)
+    assert res.sha256 == hashlib.sha256(archive).hexdigest()
+
+    # Corrupt StartHeaderCRC -> SIGNATURE_MATCHED
+    bad_start = bytearray(archive)
+    bad_start[8] ^= 0xFF
+    res_bad_start = SevenZipValidator().validate(MemoryBlockDevice(bytes(bad_start)), 0)
+    assert res_bad_start.status == CandidateStatus.SIGNATURE_MATCHED
+
+    # Corrupt NextHeaderCRC -> TRUNCATED
+    bad_next = bytearray(archive)
+    bad_next[-1] ^= 0xFF
+    res_bad_next = SevenZipValidator().validate(MemoryBlockDevice(bytes(bad_next)), 0)
+    assert res_bad_next.status == CandidateStatus.TRUNCATED
+
+    # Truncated archive -> TRUNCATED
+    res_trunc = SevenZipValidator().validate(MemoryBlockDevice(archive[:-2]), 0)
+    assert res_trunc.status == CandidateStatus.TRUNCATED
+
+    # Registry lookups
+    reg = SignatureRegistry.default_registry()
+    assert isinstance(reg.get_validator_for_extension("7z"), SevenZipValidator)
+    assert isinstance(reg.get_validator_for_extension("avif"), IsoBmffValidator)
+    assert isinstance(reg.get_validator_for_extension("cr3"), IsoBmffValidator)
+    for zip_ext in ("epub", "odt", "ods", "odp"):
+        assert isinstance(reg.get_validator_for_extension(zip_ext), ZipValidator)
+
+
+def test_isobmff_avif_cr3_large_ftyp_and_trailing_boxes() -> None:
+    """IsoBmffValidator supports AVIF, CR3, >64B ftyp, and trailing top-level boxes."""
+    # 1. AVIF with meta + idat
+    ftyp_avif = struct.pack(">I4s4sI", 20, b"ftyp", b"avif", 0) + b"mif1"
+    meta = struct.pack(">I4s", 16, b"meta") + b"\x00" * 8
+    idat = struct.pack(">I4s", 20, b"idat") + b"AVIF_PIXELS!"
+    avif = ftyp_avif + meta + idat
+    res_avif = IsoBmffValidator().validate(MemoryBlockDevice(avif + b"\x00" * 64), 0)
+    assert res_avif.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res_avif.extension == "avif"
+    assert res_avif.size_bytes == len(avif)
+
+    # 2. AVIS sequence with meta + mdat
+    ftyp_avis = struct.pack(">I4s4sI", 16, b"ftyp", b"avis", 0)
+    mdat = struct.pack(">I4s", 16, b"mdat") + b"\x11" * 8
+    avis = ftyp_avis + meta + mdat
+    res_avis = IsoBmffValidator().validate(MemoryBlockDevice(avis), 0)
+    assert res_avis.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res_avis.extension == "avif"
+
+    # 3. CR3 (brand b"crx ") with >64B ftyp and trailing free/meta/udta/moof/mdat
+    compat = b"isom" * 16 + b"crx "  # 68 bytes of compat -> ftyp = 84 bytes (> 64 B)
+    ftyp_cr3 = struct.pack(">I4s4sI", 16 + len(compat), b"ftyp", b"crx ", 0) + compat
+    moov = struct.pack(">I4s", 16, b"moov") + b"\x00" * 8
+    free_box = struct.pack(">I4s", 12, b"free") + b"\x00" * 4
+    udta_box = struct.pack(">I4s", 12, b"udta") + b"\x00" * 4
+    moof_box = struct.pack(">I4s", 16, b"moof") + b"\x00" * 8
+    cr3 = ftyp_cr3 + moov + mdat + free_box + meta + udta_box + moof_box + mdat
+    res_cr3 = IsoBmffValidator().validate(MemoryBlockDevice(cr3 + b"\x00" * 128), 0)
+    assert res_cr3.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res_cr3.extension == "cr3"
+    assert res_cr3.size_bytes == len(cr3)
+
+
+def test_tiff_raw_large_strips_short_type_subifd_jpeg_and_dng() -> None:
+    """TiffRawValidator handles >256 strips, SHORT arrays, SubIFDs, JPEGInterchange, and DNG."""
+    # Build TIFF with 300 SHORT strips (> 1024B array? 300*4 LONG = 1200B), plus SubIFD & DNGVersion
+    n_strips = 300
+    hdr = struct.pack("<2sHI", b"II", 42, 8)
+    # IFD0: 5 entries -> size = 2 + 5*12 + 4 = 66, starts at 8 -> ends at 74
+    # Place DNGVersion (4 bytes inline), Make ("Canon\x00"), SubIFDs (1 LONG -> sub_ifd),
+    # StripOffsets (300 LONGs), StripByteCounts (300 LONGs)
+    make_off = 74
+    make_bytes = b"Canon\x00"
+    offs_array_off = make_off + len(make_bytes)
+    cnts_array_off = offs_array_off + n_strips * 4
+    subifd_off = cnts_array_off + n_strips * 4
+    # SubIFD has 4 entries (SHORT StripOffsets inline 2 strips + StripByteCounts + JPEGInterchange)
+    subifd_size = 2 + 4 * 12 + 4
+    strip_data_start = subifd_off + subifd_size
+    # Each strip in IFD0 is 4 bytes -> 300 * 4 = 1200 bytes
+    strip_offsets = [strip_data_start + i * 4 for i in range(n_strips)]
+    strip_counts = [4] * n_strips
+    # SubIFD JPEGInterchange placed AFTER strip data
+    jpeg_off = strip_data_start + n_strips * 4
+    jpeg_len = 256
+    total_expected = jpeg_off + jpeg_len
+
+    ifd0_entries = (
+        struct.pack("<HHI4s", 0x010F, 2, len(make_bytes), struct.pack("<I", make_off))
+        + struct.pack("<HHI4s", 0xC612, 1, 4, b"\x01\x04\x00\x00")  # DNGVersion
+        + struct.pack("<HHI4s", 0x014A, 13, 1, struct.pack("<I", subifd_off))  # SubIFDs
+        + struct.pack("<HHI4s", 0x0111, 4, n_strips, struct.pack("<I", offs_array_off))
+        + struct.pack("<HHI4s", 0x0117, 4, n_strips, struct.pack("<I", cnts_array_off))
+    )
+    ifd0 = struct.pack("<H", 5) + ifd0_entries + struct.pack("<I", 0)
+
+    # SubIFD with SHORT inline StripOffsets/Counts + JPEGInterchangeFormat
+    sub_entries = (
+        struct.pack(
+            "<HHI4s", 0x0111, 3, 2, struct.pack("<HH", strip_data_start, strip_data_start + 8)
+        )
+        + struct.pack("<HHI4s", 0x0117, 3, 2, struct.pack("<HH", 4, 4))
+        + struct.pack("<HHI4s", 0x0201, 4, 1, struct.pack("<I", jpeg_off))
+        + struct.pack("<HHI4s", 0x0202, 4, 1, struct.pack("<I", jpeg_len))
+    )
+    sub_ifd = struct.pack("<H", 4) + sub_entries + struct.pack("<I", 0)
+
+    blob = bytearray(total_expected + 512)
+    blob[0:8] = hdr
+    blob[8:74] = ifd0
+    blob[make_off : make_off + len(make_bytes)] = make_bytes
+    blob[offs_array_off:cnts_array_off] = struct.pack(f"<{n_strips}I", *strip_offsets)
+    blob[cnts_array_off:subifd_off] = struct.pack(f"<{n_strips}I", *strip_counts)
+    blob[subifd_off:strip_data_start] = sub_ifd
+
+    res = TiffRawValidator().validate(MemoryBlockDevice(bytes(blob)), header_offset=0)
+    assert res.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res.extension == "dng"  # DNGVersion overrides Canon Make
+    assert res.size_bytes == total_expected
+
+
+def test_mp3_headerless_layer3_and_id3_padding() -> None:
+    """Mp3Validator supports headerless MPEG Layer III, null padding after ID3, and scanner."""
+    # MPEG1 Layer III (0xFF 0xFB), 128 kbps 44.1kHz -> 417 bytes/frame
+    raw_frame = b"\xff\xfb\x90\x00" + b"\x55" * (417 - 4)
+    raw_mp3 = raw_frame * 6
+    res_raw = Mp3Validator().validate(MemoryBlockDevice(raw_mp3 + b"\x00" * 256), 0)
+    assert res_raw.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res_raw.extension == "mp3"
+    assert res_raw.size_bytes == len(raw_mp3)
+
+    # MPEG2 Layer III (0xFF 0xF3): 64 kbps (idx=8), 22050 Hz (idx=0) -> 72*64000//22050 = 208 B
+    mpeg2_frame = b"\xff\xf3\x80\x00" + b"\x33" * (208 - 4)
+    mpeg2_mp3 = mpeg2_frame * 6
+    res_m2 = Mp3Validator().validate(MemoryBlockDevice(mpeg2_mp3), 0)
+    assert res_m2.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res_m2.size_bytes == len(mpeg2_mp3)
+
+    # Layer II (0xFF 0xFD -> layer_bits=2) must NOT validate as MP3
+    layer2_frame = b"\xff\xfd\x90\x00" + b"\x55" * (417 - 4)
+    res_l2 = Mp3Validator().validate(MemoryBlockDevice(layer2_frame * 6), 0)
+    assert res_l2.status == CandidateStatus.SIGNATURE_MATCHED
+
+    # ID3v2 followed by 64 bytes of null padding
+    id3_payload = b"TIT2\x00\x00\x00\x04\x00\x00Song"
+    id3_hdr = struct.pack(">3sBBB4B", b"ID3", 3, 0, 0, 0, 0, 0, len(id3_payload))
+    padded_mp3 = id3_hdr + id3_payload + (b"\x00" * 64) + raw_mp3
+    res_pad = Mp3Validator().validate(MemoryBlockDevice(padded_mp3), 0)
+    assert res_pad.status == CandidateStatus.STRUCTURE_VALIDATED
+    assert res_pad.size_bytes == len(padded_mp3)
+
+    # CarvingScanner discovers raw headerless MP3 cleanly as 1 candidate
+    disk = (b"\x00" * 2048) + raw_mp3 + (b"\x00" * 2048)
+    cands = CarvingScanner().scan(MemoryBlockDevice(disk))
+    mp3_cands = [c for c in cands if c.extension == "mp3"]
+    assert len(mp3_cands) == 1
+    assert mp3_cands[0].source_offset == 2048
+    assert mp3_cands[0].status == CandidateStatus.STRUCTURE_VALIDATED
+    assert mp3_cands[0].size_bytes == len(raw_mp3)
+
+
+def test_riff_corrupt_chunk_early_break_is_truncated() -> None:
+    """RiffValidator returns TRUNCATED when chunk loop breaks before declared RIFF end."""
+    wav = bytearray(create_minimal_wav())
+    # Corrupt the 'data' chunk id into non-ASCII bytes mid-stream while total_file_size still fits
+    data_idx = wav.index(b"data")
+    wav[data_idx : data_idx + 4] = b"\xff\x00\xfe\x01"
+    dev = MemoryBlockDevice(bytes(wav) + b"\x00" * 512)
+    res = RiffValidator().validate(dev, 0)
+    assert res.status == CandidateStatus.TRUNCATED

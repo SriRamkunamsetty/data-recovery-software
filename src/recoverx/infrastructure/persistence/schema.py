@@ -1,12 +1,76 @@
 """SQLite database schema and migrations for RecoverX session persistence."""
 
 # Current schema version
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 5
 
 MIGRATION_V2_STATEMENTS = (
     "ALTER TABLE candidates ADD COLUMN data_extents_json TEXT NOT NULL DEFAULT '[]';",
     "ALTER TABLE candidates ADD COLUMN resident_mft_offset INTEGER;",
     "ALTER TABLE candidates ADD COLUMN resident_sector_size INTEGER NOT NULL DEFAULT 512;",
+)
+
+MIGRATION_V3_DDL_STATEMENTS = (
+    (
+        "ALTER TABLE candidates "
+        "ADD COLUMN allocation_state TEXT NOT NULL DEFAULT 'Unknown allocation';"
+    ),
+    "ALTER TABLE candidates ADD COLUMN status_reason TEXT NOT NULL DEFAULT '';",
+)
+
+MIGRATION_V4_STATEMENTS = (
+    "ALTER TABLE partitions ADD COLUMN sector_size INTEGER NOT NULL DEFAULT 512;",
+)
+
+MIGRATION_V5_STATEMENTS = (
+    "ALTER TABLE candidates ADD COLUMN ntfs_compression_unit INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE candidates ADD COLUMN ntfs_cluster_size INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE candidates ADD COLUMN ntfs_initialized_size INTEGER;",
+)
+
+MIGRATION_V3_DATA_STATEMENTS = (
+    # Legacy status normalization (M15): separate AllocationState from CandidateStatus
+    """
+    UPDATE candidates
+    SET allocation_state = 'Damaged metadata',
+        status_reason = CASE
+            WHEN status_reason = '' THEN 'Migrated from legacy Corrupted status'
+            ELSE status_reason
+        END,
+        status = 'Unverified'
+    WHERE status = 'Corrupted';
+    """,
+    """
+    UPDATE candidates
+    SET allocation_state = 'Overwritten',
+        status_reason = CASE
+            WHEN status_reason = '' THEN 'Target clusters overwritten/reallocated'
+            ELSE status_reason
+        END,
+        status = 'Unverified'
+    WHERE status = 'Overwritten';
+    """,
+    """
+    UPDATE candidates
+    SET allocation_state = 'Unallocated',
+        status = 'Metadata recovered'
+    WHERE status = 'Unallocated';
+    """,
+    """
+    UPDATE candidates
+    SET allocation_state = 'Allocated (active file)',
+        status = 'Metadata recovered'
+    WHERE status = 'Allocated (active file)';
+    """,
+    """
+    UPDATE candidates
+    SET source_method = 'Carving'
+    WHERE source_method = 'Carved';
+    """,
+    """
+    UPDATE candidates
+    SET source_method = 'Metadata'
+    WHERE source_method = 'Lost volume';
+    """,
 )
 
 MIGRATION_V1 = """

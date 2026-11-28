@@ -12,16 +12,22 @@ The full specification is in `MASTER_PROMPT.md`. The work is split into sessions
 4. Recovered content is untrusted. Never execute it, never auto-open it, always apply size and resource limits.
 5. No network access in core recovery. Never transmit logs, filenames or file contents.
 6. Never claim success you have not verified. No fake devices, progress, hashes, test results or recovery statistics in production code. Demo mode must be clearly labelled.
-7. No percentage "recovery probability". Use factual statuses only: Metadata recovered, Signature matched, Preview validated, Partially readable, Truncated, Unverified, Recovery failed.
+7. No percentage "recovery probability". Use only these statuses: `Metadata recovered`, `Signature matched`, `Structure validated`, `Preview validated`, `Partially readable`, `Truncated`, `Unverified`, `Recovery failed`. `Preview validated` is set only by the preview sandbox after a real decode. Allocation state (deleted chain assumed, overwritten, unallocated, allocated, damaged metadata, unknown, unrecoverable) is a separate field, never a status.
 8. A feature whose interface exists but whose logic does not is **not implemented**. Mark it as unsupported in the UI and docs instead of returning empty results.
+9. Only Windows calls on the allowlist in `docs/WIN32_ALLOWLIST.md` may touch devices or volumes. The allowlist is enforced in code at runtime (exact access mask, disposition, share mode, IOCTL code) and by a source-scan test.
+10. A filesystem or format is **Supported** only if independent-tool or real-world test images pass. Our own builders alone justify at most **Partial**. `docs/CAPABILITIES.md` is the single source of truth.
+11. The elevated helper never accepts a device path from the client. It accepts a disk identity, re-enumerates devices itself, and refuses system, boot and fixed disks by default.
+12. Recovered content is decoded only inside the preview sandbox. The GUI process never decodes it.
+13. Never fabricate device facts. If a property cannot be read, show `"Unknown"`, never a default.
+14. A milestone is done only when CI is green on both Linux and Windows and a separate review session found no open safety issue.
 
 ## How to work
 
 - Do only the milestone named in the prompt. When it is done and its checks pass, stop and report. Put ideas for extra work in the report instead of building them.
 - At the start of a session read `PROGRESS.md`, `docs/DECISIONS.md` and the milestone text. At the end update `PROGRESS.md` (what is truly done, what is partial, known issues) and record any design decision in `docs/DECISIONS.md`.
-- Run the real checks before reporting done: `pytest`, `ruff check`, `ruff format --check`, `mypy`. Paste real results. If a check cannot run here (for example Windows-only code on Linux), say exactly which one and why. Do not call a feature done on a syntax check alone.
+- Run the real checks before reporting done: `pytest`, `ruff check`, `ruff format --check`, `mypy src tests tools`. Paste real results. If a check cannot run here (for example Windows-only code on Linux), say exactly which one and why. Do not call a feature done on a syntax check alone.
 - Fix regressions before moving on. Never weaken or delete a test to make it pass.
-- Windows-only code lives in `devices/windows_*` and imports `ctypes.windll` lazily, so the core package imports and its tests run on any OS. Qt tests run headless with `QT_QPA_PLATFORM=offscreen`.
+- Windows-only code lives in `infrastructure/storage/win32/` and imports `ctypes.windll` lazily, so the core package imports and its tests run on any OS. Qt tests run headless with `QT_QPA_PLATFORM=offscreen`.
 - Use explicit constructor dependencies. The UI never touches raw devices; it calls application services.
 - Validate every offset, length and count read from disk before use, with overflow-safe arithmetic.
 - Do not add large dependencies without a written reason in `DECISIONS.md`. Check each dependency's license before adding it.

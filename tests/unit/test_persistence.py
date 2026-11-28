@@ -10,11 +10,13 @@ from recoverx.domain.enums import (
     JobStatus,
     RecoverySourceMethod,
 )
+from recoverx.domain.partition import PartitionInfo
 from recoverx.domain.session import RecoverySession, ScanJobRecord
 from recoverx.infrastructure.persistence.db import DatabaseManager
 from recoverx.infrastructure.persistence.repositories import (
     CandidateRepository,
     JobRepository,
+    PartitionRepository,
     SessionRepository,
 )
 
@@ -38,7 +40,13 @@ def test_database_manager_memory_and_migrations() -> None:
     cursor = db.connection.execute("SELECT MAX(version) FROM schema_migrations;")
     row = cursor.fetchone()
     assert row is not None
-    assert row[0] == 2
+    assert row[0] == 5
+    cols = [c[1] for c in db.connection.execute("PRAGMA table_info(partitions);").fetchall()]
+    assert "sector_size" in cols
+    cand_cols = [c[1] for c in db.connection.execute("PRAGMA table_info(candidates);").fetchall()]
+    assert "ntfs_compression_unit" in cand_cols
+    assert "ntfs_cluster_size" in cand_cols
+    assert "ntfs_initialized_size" in cand_cols
     db.close()
 
 
@@ -239,23 +247,240 @@ def test_corruption_recovery_path(tmp_path: Path) -> None:
 
 
 def test_database_manager_migrates_v1_to_v2(tmp_path: Path) -> None:
-    """Existing v1 databases are automatically migrated to v2 with NTFS extent columns."""
+    """Existing v1 databases migrate cleanly through v2 to v3 preserving legacy rows."""
+    import json
     import sqlite3
 
+    from recoverx.domain.enums import AllocationState
     from recoverx.infrastructure.persistence.schema import MIGRATION_V1
 
     db_path = tmp_path / "legacy_v1.db"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(MIGRATION_V1)
     conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (1, 100.0);")
+    conn.execute(
+        """
+        INSERT INTO sessions (
+            session_id, name, created_at, updated_at, status,
+            source_path, source_identity_json, triage_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """,
+        (
+            "sess_leg",
+            "Legacy",
+            1.0,
+            1.0,
+            "active",
+            "img.raw",
+            json.dumps(
+                {
+                    "vendor": "V",
+                    "product": "P",
+                    "serial": "S",
+                    "capacity_bytes": 512,
+                    "logical_sector_size": 512,
+                    "physical_sector_size": 512,
+                    "disk_identifier": "id",
+                    "sector0_hash": "",
+                }
+            ),
+            "Readable, supported filesystem present",
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO candidates (
+            candidate_id, session_id, filename, relative_path, source_offset,
+            size_bytes, extension, status, source_method
+        ) VALUES
+        ('c_over', 'sess_leg', 'a.bin', 'a.bin', 0, 10, 'bin', 'Overwritten', 'Metadata'),
+        ('c_corr', 'sess_leg', 'b.jpg', 'b.jpg', 512, 20, 'jpg', 'Corrupted', 'Carved'),
+        (
+            'c_act', 'sess_leg', 'c.txt', 'c.txt', 1024, 30, 'txt',
+            'Allocated (active file)', 'Metadata'
+        );
+        """
+    )
     conn.commit()
     conn.close()
 
     db = DatabaseManager(db_path)
     cols = [c[1] for c in db.connection.execute("PRAGMA table_info(candidates);").fetchall()]
     assert "data_extents_json" in cols
-    assert "resident_mft_offset" in cols
-    assert "resident_sector_size" in cols
+    assert "allocation_state" in cols
+    assert "status_reason" in cols
     row = db.connection.execute("SELECT MAX(version) FROM schema_migrations;").fetchone()
-    assert row is not None and row[0] == 2
+    assert row is not None and row[0] == 5
+    part_cols = [c[1] for c in db.connection.execute("PRAGMA table_info(partitions);").fetchall()]
+    assert "sector_size" in part_cols
+
+    loaded = {
+        c.candidate_id: c for c in CandidateRepository(db.connection).get_by_session("sess_leg")
+    }
+    assert loaded["c_over"].status == CandidateStatus.UNVERIFIED
+    assert loaded["c_over"].allocation_state == AllocationState.OVERWRITTEN
+    assert loaded["c_corr"].status == CandidateStatus.UNVERIFIED
+    assert loaded["c_corr"].allocation_state == AllocationState.DAMAGED_METADATA
+    assert loaded["c_corr"].source_method == RecoverySourceMethod.CARVING
+    assert loaded["c_act"].status == CandidateStatus.METADATA_RECOVERED
+    assert loaded["c_act"].allocation_state == AllocationState.ALLOCATED
+    db.close()
+
+
+def test_partition_repository_4096_and_lost_volume_no_collision(tmp_path: Path) -> None:
+    """PartitionRepository persists sector_size=4096 and avoids lost-volume ID collisions."""
+    db = DatabaseManager(tmp_path / "parts.db")
+    session_repo = SessionRepository(db.connection)
+    part_repo = PartitionRepository(db.connection)
+
+    session_repo.save(
+        RecoverySession(
+            session_id="sess_part",
+            name="4Kn Disk",
+            created_at=1000.0,
+            updated_at=1000.0,
+            status="active",
+            source_path="disk4k.img",
+            source_identity=_make_dummy_identity(),
+            triage_status=DeviceTriageStatus.SUPPORTED_FILESYSTEM,
+        )
+    )
+
+    regular = PartitionInfo(
+        partition_number=1,
+        start_sector=2048,
+        sector_count=100_000,
+        sector_size=4096,
+        partition_type_or_guid="NTFS",
+        name="Primary",
+        is_bootable=True,
+    )
+    lost = PartitionInfo(
+        partition_number=1,
+        start_sector=2048,
+        sector_count=80_000,
+        sector_size=4096,
+        partition_type_or_guid="exFAT",
+        name="LostVol",
+        is_bootable=False,
+    )
+
+    part_repo.save_batch("sess_part", [regular], is_lost_volume=False)
+    part_repo.save_batch("sess_part", [lost], is_lost_volume=True)
+
+    loaded = part_repo.get_by_session("sess_part")
+    assert len(loaded) == 2
+    by_name = {p.name: p for p in loaded}
+    assert by_name["Primary"].sector_size == 4096
+    assert by_name["Primary"].start_offset_bytes == 2048 * 4096
+    assert by_name["Primary"].is_bootable is True
+    assert by_name["LostVol"].sector_size == 4096
+    assert by_name["LostVol"].partition_type_or_guid == "exFAT"
+
+    # ON CONFLICT DO UPDATE updates sector_count and sector_size too
+    updated_regular = PartitionInfo(
+        partition_number=1,
+        start_sector=2048,
+        sector_count=120_000,
+        sector_size=512,
+        partition_type_or_guid="FAT32",
+        name="PrimaryUpdated",
+        is_bootable=False,
+    )
+    part_repo.save_batch("sess_part", [updated_regular], is_lost_volume=False)
+    reloaded = {p.name: p for p in part_repo.get_by_session("sess_part")}
+    assert "PrimaryUpdated" in reloaded
+    assert reloaded["PrimaryUpdated"].sector_count == 120_000
+    assert reloaded["PrimaryUpdated"].sector_size == 512
+    assert reloaded["PrimaryUpdated"].is_bootable is False
+    db.close()
+
+
+def test_database_manager_migrates_v3_to_v4(tmp_path: Path) -> None:
+    """Existing v3 databases migrate cleanly to v4 adding partitions.sector_size."""
+    import json
+    import sqlite3
+
+    from recoverx.infrastructure.persistence.schema import (
+        MIGRATION_V1,
+        MIGRATION_V2_STATEMENTS,
+        MIGRATION_V3_DDL_STATEMENTS,
+    )
+
+    db_path = tmp_path / "legacy_v3.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(MIGRATION_V1)
+    for stmt in MIGRATION_V2_STATEMENTS + MIGRATION_V3_DDL_STATEMENTS:
+        conn.execute(stmt)
+    for v in (1, 2, 3):
+        conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, 100.0);", (v,))
+    conn.execute(
+        """
+        INSERT INTO sessions (
+            session_id, name, created_at, updated_at, status,
+            source_path, source_identity_json, triage_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """,
+        (
+            "sess_v3",
+            "V3 Session",
+            1.0,
+            1.0,
+            "active",
+            "img.raw",
+            json.dumps(
+                {
+                    "vendor": "V",
+                    "product": "P",
+                    "serial": "S",
+                    "capacity_bytes": 4096,
+                    "logical_sector_size": 512,
+                    "physical_sector_size": 512,
+                    "disk_identifier": "id",
+                    "sector0_hash": "",
+                }
+            ),
+            "Readable, supported filesystem present",
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO partitions (
+            partition_id, session_id, partition_index, start_sector,
+            sector_count, filesystem_type, is_active, is_lost_volume, description
+        ) VALUES ('p1', 'sess_v3', 1, 2048, 4096, 'NTFS', 1, 0, 'LegacyPart');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = DatabaseManager(db_path)
+    row = db.connection.execute("SELECT MAX(version) FROM schema_migrations;").fetchone()
+    assert row is not None and row[0] == 5
+
+    loaded = PartitionRepository(db.connection).get_by_session("sess_v3")
+    assert len(loaded) == 1
+    assert loaded[0].name == "LegacyPart"
+    assert loaded[0].sector_size == 512
+
+    ntfs_comp = RecoveryCandidate(
+        candidate_id="cand_ntfs_comp",
+        filename="comp.txt",
+        relative_path="comp.txt",
+        source_offset=4096,
+        size_bytes=8192,
+        extension="txt",
+        status=CandidateStatus.METADATA_RECOVERED,
+        source_method=RecoverySourceMethod.METADATA,
+        data_extents=((8192, 4096), (0, 4096)),
+        ntfs_compression_unit=16,
+        ntfs_cluster_size=4096,
+        ntfs_initialized_size=8192,
+    )
+    CandidateRepository(db.connection).save_batch("sess_v3", [ntfs_comp])
+    reloaded = CandidateRepository(db.connection).get_by_session("sess_v3")
+    assert len(reloaded) == 1
+    assert reloaded[0].ntfs_compression_unit == 16
+    assert reloaded[0].ntfs_cluster_size == 4096
+    assert reloaded[0].ntfs_initialized_size == 8192
     db.close()

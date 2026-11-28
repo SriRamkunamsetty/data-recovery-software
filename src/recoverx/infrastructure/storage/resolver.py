@@ -21,18 +21,35 @@ class AmbiguousSeparationError(SeparationError):
 
 @dataclass(frozen=True)
 class VolumeIdentity:
-    """Forensic identity of a volume and its underlying physical disk."""
+    """Forensic identity of a volume and its underlying physical disk(s)."""
 
     volume_id: str  # Unique volume GUID or volume serial string
-    physical_disk_number: int | None  # Physical drive index, e.g. 1 for PhysicalDrive1
+    physical_disk_number: int | None  # Primary physical drive index, e.g. 1 for PhysicalDrive1
     device_path: str = ""
     mount_point: str = ""
+    physical_disk_numbers: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.volume_id.strip():
             raise ValueError("volume_id cannot be empty")
         if self.physical_disk_number is not None and self.physical_disk_number < 0:
             raise ValueError("physical_disk_number must be non-negative")
+        for disk_num in self.physical_disk_numbers:
+            if disk_num < 0:
+                raise ValueError("physical_disk_numbers must all be non-negative")
+
+    @property
+    def all_physical_disk_numbers(self) -> tuple[int, ...]:
+        """Return all unique physical disk numbers associated with this volume."""
+        ordered: list[int] = []
+        seen: set[int] = set()
+        for disk_num in self.physical_disk_numbers:
+            if disk_num not in seen:
+                seen.add(disk_num)
+                ordered.append(disk_num)
+        if self.physical_disk_number is not None and self.physical_disk_number not in seen:
+            ordered.append(self.physical_disk_number)
+        return tuple(ordered)
 
 
 class VolumeIdentityResolver(ABC):
@@ -86,23 +103,20 @@ class VolumeIdentityResolver(ABC):
                 f"as the source device. Operation strictly refused to prevent data loss."
             )
 
-        # 2. Same physical disk match
-        if (
-            source_ident.physical_disk_number is not None
-            and target_ident.physical_disk_number is not None
-            and source_ident.physical_disk_number == target_ident.physical_disk_number
-        ):
+        # 2. Same physical disk match (including all spanned extents)
+        source_disks = set(source_ident.all_physical_disk_numbers)
+        target_disks = set(target_ident.all_physical_disk_numbers)
+        overlap = source_disks & target_disks
+        if overlap:
+            disk_num = min(overlap)
             raise DestinationOnSourceError(
                 f"Selected {role} resides on the SAME PHYSICAL DISK "
-                f"(Disk {target_ident.physical_disk_number}) as the source device. "
+                f"(Disk {disk_num}) as the source device. "
                 f"Operation strictly refused to protect all partitions of the source disk."
             )
 
         # 3. If source is a physical disk but target physical disk could not be determined
-        if (
-            source_ident.physical_disk_number is not None
-            and target_ident.physical_disk_number is None
-        ):
+        if source_disks and not target_disks:
             raise AmbiguousSeparationError(
                 f"Cannot establish physical disk identity for {role} path: '{target_path}'. "
                 f"Refusing operation to prevent accidental overwrite of source disk."

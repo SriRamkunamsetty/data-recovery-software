@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from recoverx.config import AppConfig
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
 from recoverx.presentation.async_util import run_async
@@ -38,7 +39,7 @@ from recoverx.services.candidate_reader import read_candidate_preview_bytes
 
 logger = logging.getLogger(__name__)
 
-MAX_PREVIEW_BYTES = 5 * 1024 * 1024  # 5 MiB ceiling for in-dialog preview decoding
+MAX_PREVIEW_BYTES = AppConfig().max_preview_file_size_bytes
 
 
 class FilePreviewDialog(QDialog):
@@ -60,6 +61,7 @@ class FilePreviewDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.candidate = candidate
+        self.verified_candidate = candidate
         self.device = device
         self.sandbox = sandbox or PreviewSandbox()
         self._async = async_load
@@ -142,17 +144,18 @@ class FilePreviewDialog(QDialog):
             self._show_text_message("Empty file (0 bytes). No preview available.")
             return
 
-        if self.candidate.size_bytes > MAX_PREVIEW_BYTES:
+        ceiling = min(MAX_PREVIEW_BYTES, self.sandbox.max_input_bytes)
+        if self.candidate.size_bytes > ceiling:
             self._show_text_message(
                 f"Candidate size ({self.candidate.size_bytes:,} bytes) exceeds the preview ceiling "
-                f"({MAX_PREVIEW_BYTES:,} bytes).\n\n"
+                f"({ceiling:,} bytes).\n\n"
                 "To protect memory and prevent GUI hangs, large previews are restricted.\n"
                 "You can recover this file to a separate drive to inspect its complete contents."
             )
             return
 
         try:
-            data = read_candidate_preview_bytes(self.device, self.candidate, MAX_PREVIEW_BYTES)
+            data = read_candidate_preview_bytes(self.device, self.candidate, ceiling)
         except Exception as exc:
             logger.warning("Failed to read candidate bytes for preview: %s", exc)
             self._show_failure_message(f"Preview failed: Read error ({exc})")
@@ -176,6 +179,7 @@ class FilePreviewDialog(QDialog):
         self._render(ext, result)
 
     def _render(self, ext: str, result: PreviewResult) -> None:
+        self.verified_candidate = self.sandbox.apply_outcome_to_candidate(self.candidate, result)
         if not result.success or result.preview_type == "error":
             self._show_failure_message(
                 f"Unverified: {result.error or 'Failed to decode file structure'}"
@@ -206,6 +210,16 @@ class FilePreviewDialog(QDialog):
                     dim = make_label(f"{w} \u00d7 {h} px  ·  {fmt}", "caption")
                     dim.setAlignment(Qt.AlignmentFlag.AlignCenter)
                     self.preview_container.addWidget(dim)
+                    exif_fields = [
+                        (k.replace("_", " ").title(), str(result.metadata[k]))
+                        for k in ("camera_make", "camera_model", "date_time_original")
+                        if result.metadata.get(k)
+                    ]
+                    if exif_fields:
+                        exif_grid = KeyValueGrid(2)
+                        for label_text, value_text in exif_fields:
+                            exif_grid.add(label_text, value_text)
+                        self.preview_container.addWidget(exif_grid)
                     return
             except Exception as exc:
                 logger.warning("Error rendering base64 image pixmap: %s", exc)
@@ -220,8 +234,8 @@ class FilePreviewDialog(QDialog):
             self.preview_container.addWidget(text_edit)
             return
 
-        # 3. Render Archive Listing (ZIP / OOXML)
-        if result.preview_type == "archive":
+        # 3. Render Archive / Office Document Listing (ZIP / OOXML / ODF)
+        if result.preview_type in ("archive", "document"):
             doc_type = result.metadata.get("document_type", "Archive")
             total = result.metadata.get("total_entries", 0)
             zip_slip = result.metadata.get("zip_slip_risk", "None")
@@ -230,12 +244,19 @@ class FilePreviewDialog(QDialog):
                 warn = Banner("bad", "alert")
                 warn.set_content("Security risk in archive", str(zip_slip), "bad", "alert")
                 self.preview_container.addWidget(warn)
+            if result.preview_type == "document" and result.content:
+                doc_edit = QPlainTextEdit()
+                doc_edit.setAccessibleName(f"Document text preview of {self.candidate.filename}")
+                doc_edit.setReadOnly(True)
+                doc_edit.setPlainText(result.content)
+                doc_edit.setMinimumHeight(180)
+                self.preview_container.addWidget(doc_edit)
             if result.entries:
                 table = QTableWidget(len(result.entries), 2)
                 table.setHorizontalHeaderLabels(["FILENAME", "UNCOMPRESSED SIZE"])
                 table.verticalHeader().setVisible(False)
                 table.setShowGrid(False)
-                table.setMinimumHeight(240)
+                table.setMinimumHeight(160 if result.preview_type == "document" else 240)
                 table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
                 for r, item in enumerate(result.entries):
                     table.setItem(r, 0, QTableWidgetItem(str(item.get("name", ""))))
@@ -243,7 +264,63 @@ class FilePreviewDialog(QDialog):
                 self.preview_container.addWidget(table)
             return
 
-        # 4. Render Multimedia / Database Metadata
+        # 4. Render SQLite Schema & Sample Rows
+        if result.preview_type == "sqlite":
+            self.preview_container.addWidget(
+                make_label(str(result.metadata.get("format", "SQLite 3 Database")), "h3")
+            )
+            if result.metadata:
+                grid = KeyValueGrid(2)
+                for k, v in result.metadata.items():
+                    grid.add(k.replace("_", " ").title(), str(v))
+                self.preview_container.addWidget(grid)
+            if result.entries:
+                table = QTableWidget(len(result.entries), 3)
+                table.setAccessibleName(f"SQLite tables of {self.candidate.filename}")
+                table.setHorizontalHeaderLabels(["TABLE", "ROWS", "COLUMNS"])
+                table.verticalHeader().setVisible(False)
+                table.setShowGrid(False)
+                table.setMinimumHeight(140)
+                table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+                sample_lines: list[str] = []
+                for r, entry in enumerate(result.entries):
+                    tname = str(entry.get("table", ""))
+                    rcount = int(entry.get("row_count", 0))
+                    cols = [str(c) for c in entry.get("columns", [])]
+                    table.setItem(r, 0, QTableWidgetItem(tname))
+                    table.setItem(r, 1, QTableWidgetItem(f"{rcount:,}"))
+                    table.setItem(r, 2, QTableWidgetItem(", ".join(cols)))
+                    rows_data = entry.get("sample_rows", [])
+                    if rows_data:
+                        sample_lines.append(f"--- {tname} ({rcount:,} rows) ---")
+                        sample_lines.append(" | ".join(cols))
+                        for row_vals in rows_data:
+                            sample_lines.append(" | ".join(str(v) for v in row_vals))
+                self.preview_container.addWidget(table)
+                if sample_lines:
+                    sample_edit = QPlainTextEdit()
+                    sample_edit.setAccessibleName(
+                        f"SQLite sample rows of {self.candidate.filename}"
+                    )
+                    sample_edit.setReadOnly(True)
+                    sample_edit.setPlainText("\n".join(sample_lines))
+                    sample_edit.setMinimumHeight(140)
+                    self.preview_container.addWidget(sample_edit)
+            return
+
+        # 5. Render PDF Document Summary
+        if result.preview_type == "pdf":
+            self.preview_container.addWidget(
+                make_label(str(result.metadata.get("format", "PDF Document")), "h3")
+            )
+            if result.metadata:
+                grid = KeyValueGrid(2)
+                for k, v in result.metadata.items():
+                    grid.add(k.replace("_", " ").title(), str(v))
+                self.preview_container.addWidget(grid)
+            return
+
+        # 6. Render Multimedia / Generic Metadata
         if result.metadata:
             grid = KeyValueGrid(2)
             for k, v in result.metadata.items():

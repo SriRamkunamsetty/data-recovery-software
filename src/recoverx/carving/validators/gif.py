@@ -110,7 +110,7 @@ class GifValidator(FormatValidator):
                 # Trailer reached! File is complete
                 total_size = curr_offset - header_offset + 1
                 status = (
-                    CandidateStatus.PREVIEW_VALIDATED
+                    CandidateStatus.STRUCTURE_VALIDATED
                     if images_count > 0
                     else CandidateStatus.SIGNATURE_MATCHED
                 )

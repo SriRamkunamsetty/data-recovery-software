@@ -9,11 +9,21 @@ from typing import Any
 
 from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from recoverx.domain.enums import DeviceTriageStatus
 from recoverx.domain.session import DeviceTriageResult
-from recoverx.infrastructure.storage.base import DeviceAccessDeniedError, ReadOnlyBlockDevice
+from recoverx.infrastructure.storage.base import (
+    DeviceAccessDeniedError,
+    ReadOnlyBlockDevice,
+)
 from recoverx.infrastructure.storage.image import DiskImageReader
 from recoverx.infrastructure.storage.win32.discovery import (
     DiscoveredWindowsDevice,
@@ -23,8 +33,10 @@ from recoverx.infrastructure.storage.win32.helper.client import (
     NamedPipeClient,
     WindowsElevatedDeviceReader,
     launch_elevated_helper,
+    new_session_pipe_params,
 )
 from recoverx.infrastructure.storage.win32.reader import WindowsRawDeviceReader
+from recoverx.infrastructure.storage.win32.resolver import WindowsVolumeIdentityResolver
 from recoverx.presentation.async_util import run_async
 from recoverx.presentation.device_view import DeviceRow, describe, format_size
 from recoverx.presentation.pages.base import Page
@@ -92,6 +104,7 @@ class DeviceSelectionPage(Page):
         self._rows: list[DeviceRow] = []
         self._cards: list[Card] = []
         self._picked: DeviceRow | None = None
+        self._pending_device_path: str | None = None
         self._enumerator = WindowsDeviceEnumerator()
         self.setAcceptDrops(True)
         self._build()
@@ -148,7 +161,7 @@ class DeviceSelectionPage(Page):
         es = EmptyState(
             "image-file",
             "Choose a disk image file",
-            "Drop a .img, .raw, .bin, .dd or .vhd file here, or browse for one. "
+            "Drop a .img, .raw, .bin, .dd, .vhd or .e01 file here, or browse for one. "
             "Working from an image is the safest way to recover from a failing drive.",
         )
         browse = Button("Browse for image…", "primary", "folder-open")
@@ -208,6 +221,18 @@ class DeviceSelectionPage(Page):
         self.triage_status_lbl = grid.add("Health check")
         self.hash_lbl = grid.add("Sector 0 SHA-256", mono=True)
         box.addWidget(grid)
+        wrap_row = QHBoxLayout()
+        wrap_row.setSpacing(10)
+        self.wraparound_btn = Button("Check wraparound", "secondary", "scan", compact=True)
+        self.wraparound_btn.setAccessibleName("Check capacity wraparound button")
+        self.wraparound_btn.setEnabled(False)
+        self.wraparound_btn.clicked.connect(self._on_check_wraparound)
+        wrap_row.addWidget(self.wraparound_btn, 0, Qt.AlignmentFlag.AlignTop)
+        self.wraparound_status_lbl = make_label("", "caption", wrap=True, selectable=True)
+        self.wraparound_status_lbl.setAccessibleName("Wraparound check result")
+        self.wraparound_status_lbl.hide()
+        wrap_row.addWidget(self.wraparound_status_lbl, 1)
+        box.addLayout(wrap_row)
         card.body.addWidget(self.info_box)
         self.info_box.hide()
         card.body.addStretch(1)
@@ -275,6 +300,21 @@ class DeviceSelectionPage(Page):
             card = self._device_card(row, i)
             self._cards.append(card)
             self.physical_col.insertWidget(self.physical_col.count() - 1, card)
+        if self._pending_device_path is not None:
+            pending = self._pending_device_path
+            self._pending_device_path = None
+            self.select_device_by_path(pending)
+
+    def select_device_by_path(self, device_path: str) -> bool:
+        """Select a discovered physical device matching ``device_path`` if available."""
+        self.set_tab(0)
+        self.tab_stack.setCurrentIndex(0)
+        for i, row in enumerate(self._rows):
+            if row.path == device_path:
+                self._on_pick(i)
+                return True
+        self._pending_device_path = device_path
+        return False
 
     def _device_card(self, row: DeviceRow, index: int) -> Card:
         card = Card(interactive=True, padding=18)
@@ -304,6 +344,9 @@ class DeviceSelectionPage(Page):
             c.set_selected(i == index)
         self.confirm_btn.setEnabled(False)
         self.check_btn.setEnabled(row.selectable)
+        self.wraparound_btn.setEnabled(False)
+        self.wraparound_status_lbl.setText("")
+        self.wraparound_status_lbl.hide()
         self._show_info(
             row.name,
             row.kind,
@@ -400,14 +443,52 @@ class DeviceSelectionPage(Page):
             )
         self.banner.set_content(triage.status.value, message, tone, icon)
         self.confirm_btn.setEnabled(triage.can_scan)
+        self.wraparound_btn.setEnabled(not reader.is_closed and reader.size_bytes > 0)
+        self.wraparound_status_lbl.setText("")
+        self.wraparound_status_lbl.hide()
+
+    def _on_check_wraparound(self) -> None:
+        reader = self.current_reader
+        if reader is None or reader.is_closed:
+            return
+        self.wraparound_btn.setEnabled(False)
+        self.wraparound_status_lbl.setProperty("role", "caption")
+        self.wraparound_status_lbl.style().unpolish(self.wraparound_status_lbl)
+        self.wraparound_status_lbl.style().polish(self.wraparound_status_lbl)
+        self.wraparound_status_lbl.setText("Checking address wraparound (read-only)…")
+        self.wraparound_status_lbl.show()
+        run_async(
+            self,
+            lambda: self.triage_service.detect_capacity_wraparound(reader),
+            lambda res, err: self._on_wraparound_checked(reader, res, err),
+        )
+
+    def _on_wraparound_checked(
+        self, reader: ReadOnlyBlockDevice, result: Any, error: Exception | None
+    ) -> None:
+        if self.current_reader is not reader:
+            return
+        self.wraparound_btn.setEnabled(not reader.is_closed and reader.size_bytes > 0)
+        if error is not None or result is None:
+            role = "bad"
+            text = f"Wraparound check failed: {error}" if error else "Wraparound check failed."
+        else:
+            suspected, detail = result
+            role = "warn" if suspected else "ok"
+            text = str(detail)
+        self.wraparound_status_lbl.setProperty("role", role)
+        self.wraparound_status_lbl.style().unpolish(self.wraparound_status_lbl)
+        self.wraparound_status_lbl.style().polish(self.wraparound_status_lbl)
+        self.wraparound_status_lbl.setText(text)
+        self.wraparound_status_lbl.show()
 
     # ------------------------------------------------------------- disk image
     def _open_file_dialog(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Raw Disk Image File",
+            "Select Disk Image File",
             "",
-            "Disk Images (*.img *.raw *.bin *.dd *.vhd);;All Files (*.*)",
+            "Disk Images (*.img *.raw *.bin *.dd *.vhd *.e01);;All Files (*.*)",
         )
         if file_path:
             self.load_image(file_path)
@@ -501,39 +582,84 @@ class DeviceSelectionPage(Page):
 
     # --------------------------------------------------------- physical device
     def _open_physical(
-        self, dev: DiscoveredWindowsDevice
+        self, dev: DiscoveredWindowsDevice, allow_fixed: bool = False
     ) -> tuple[ReadOnlyBlockDevice, DeviceTriageResult]:
+        resolver = WindowsVolumeIdentityResolver()
+        resolver.validate_source_disk_safety(
+            disk_number=dev.physical_disk_number,
+            is_removable=dev.is_removable,
+            allow_fixed=allow_fixed,
+        )
         reader: ReadOnlyBlockDevice
         try:
             reader = WindowsRawDeviceReader(
                 device_path=dev.device_path, physical_disk_number=dev.physical_disk_number
             )
         except DeviceAccessDeniedError:
-            import uuid
-
-            pipe_name = f"recoverx_read_helper_{uuid.uuid4().hex[:8]}"
-            client = NamedPipeClient(pipe_name)
-            if not client.connect(timeout_ms=500):
-                launch_elevated_helper(pipe_name)
-                client.connect_with_retry(timeout_ms=5000)
+            pipe_name, secret, client_pid, client_sid = new_session_pipe_params()
+            client = NamedPipeClient(pipe_name, session_secret=secret)
+            proc_handle = launch_elevated_helper(
+                pipe_name,
+                session_secret=secret,
+                client_pid=client_pid,
+                client_sid=client_sid,
+            )
+            client.connect_with_retry(timeout_ms=5000)
             reader = WindowsElevatedDeviceReader(
                 pipe_client=client,
                 device_path=dev.device_path,
                 physical_disk_number=dev.physical_disk_number,
+                expected_identity=dev.to_storage_device().identity,
+                allow_fixed=allow_fixed,
                 owns_client=True,
+                helper_process_handle=proc_handle,
             )
+        try:
+            resolver.validate_source_disk_safety(
+                disk_number=reader.device_info.physical_disk_number,
+                is_removable=reader.device_info.is_removable,
+                allow_fixed=allow_fixed,
+            )
+        except Exception:
+            reader.close()
+            raise
         return reader, self.triage_service.triage_device(reader)
 
     def _on_check(self) -> None:
         if self._picked is None:
             return
         row = self._picked
+        allow_fixed = False
+        if row.device.is_removable is False or row.device.is_removable is None:
+            expected_label = f"PhysicalDrive{row.device.physical_disk_number}"
+            kind_desc = (
+                "is a fixed disk"
+                if row.device.is_removable is False
+                else "has unknown removability (Windows did not report RemovableMedia)"
+            )
+            typed, ok = QInputDialog.getText(
+                self,
+                "Confirm Fixed / Unverified Disk Selection",
+                f"'{row.name}' ({expected_label}) {kind_desc}.\n"
+                f"Type {expected_label} to confirm read-only inspection:",
+            )
+            if not ok or typed.strip().lower() != expected_label.lower():
+                self.banner.set_content(
+                    "Disk inspection cancelled",
+                    f"Confirmation text did not match {expected_label}.",
+                    "warn",
+                    "alert",
+                )
+                return
+            allow_fixed = True
         self.check_btn.setEnabled(False)
         self.banner.set_content(
             "Checking device…", "Opening read-only and reading the first sectors.", "accent", "scan"
         )
         run_async(
-            self, lambda: self._open_physical(row.device), lambda r, e: self._on_checked(row, r, e)
+            self,
+            lambda: self._open_physical(row.device, allow_fixed=allow_fixed),
+            lambda r, e: self._on_checked(row, r, e),
         )
 
     def _on_checked(self, row: DeviceRow, result: Any, error: Exception | None) -> None:
@@ -557,11 +683,11 @@ class DeviceSelectionPage(Page):
         fs = row.filesystems if row.filesystems != "Unknown" else "Not reported by Windows"
         self._apply_identity_and_triage(reader, triage, row.name, row.kind, row.bus, fs)
 
-    def load_physical_device(self, dev: DiscoveredWindowsDevice) -> None:
+    def load_physical_device(self, dev: DiscoveredWindowsDevice, allow_fixed: bool = False) -> None:
         """Open and triage a discovered physical storage device (synchronous)."""
         row = describe(dev)
         try:
-            reader, triage = self._open_physical(dev)
+            reader, triage = self._open_physical(dev, allow_fixed=allow_fixed)
         except Exception as exc:
             self._on_checked(row, None, exc)
             return

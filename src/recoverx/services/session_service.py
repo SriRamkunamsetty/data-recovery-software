@@ -1,11 +1,12 @@
 """Session application service managing recovery lifecycles, persistence, and execution."""
 
 import logging
+import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from recoverx.config import CollisionPolicy
+from recoverx.config import AppConfig, CollisionPolicy
 from recoverx.domain.recovery import RecoveryResult
 from recoverx.domain.session import (
     CancellationToken,
@@ -42,9 +43,12 @@ class SessionService:
         job_manager: JobManager | None = None,
         coordinator: ScanCoordinator | None = None,
         recovery_service: RecoveryService | None = None,
+        work_directory: Path | str | None = None,
     ) -> None:
         self.db = db_manager
         self.resolver = resolver
+        self._explicit_work_dir = work_directory is not None
+        self.work_directory = Path(work_directory) if work_directory else AppConfig().work_directory
         self.session_repo = SessionRepository(self.db.connection)
         self.job_repo = JobRepository(self.db.connection)
         self.candidate_repo = CandidateRepository(self.db.connection)
@@ -55,6 +59,17 @@ class SessionService:
         self.recovery_service = recovery_service or RecoveryService(resolver=self.resolver)
         self.triage_service = DeviceTriageService()
 
+    def verify_work_directory_separation(self, source_device: ReadOnlyBlockDevice) -> None:
+        """Verify DB, logs, temp dir, and work directory do not reside on the source disk."""
+        if self.db.db_path is not None:
+            self.resolver.verify_separation(
+                source_device, self.db.db_path.parent, role="session database directory"
+            )
+        self.resolver.verify_separation(source_device, self.work_directory, role="work directory")
+        self.resolver.verify_separation(
+            source_device, Path(tempfile.gettempdir()), role="temp directory"
+        )
+
     def create_session(
         self,
         source_path: str,
@@ -62,7 +77,9 @@ class SessionService:
         name: str | None = None,
         notes: str = "",
     ) -> RecoverySession:
-        """Create and persist a new recovery session for a storage device."""
+        """Create and persist a new recovery session after verifying work-dir separation."""
+        # Rule 2 of CLAUDE.md: DB, logs, and work directory must not live on source disks/volumes
+        self.verify_work_directory_separation(source_device)
         now = time.time()
         session_id = f"sess_{uuid.uuid4().hex[:12]}"
         session_name = (
@@ -107,6 +124,9 @@ class SessionService:
         scan_lost_volumes: bool = True,
         progress_callback: ScanProgressCallback | None = None,
         cancellation_token: CancellationToken | None = None,
+        workers: int = 1,
+        enable_fragment_reassembly: bool = False,
+        allow_encrypted_carving: bool = False,
     ) -> ScanCoordinatorResult:
         """Execute a coordinated recovery scan on a session's source device."""
         session = self.session_repo.get(session_id)
@@ -131,6 +151,9 @@ class SessionService:
                 scan_lost_volumes=scan_lost_volumes,
                 progress_callback=progress_callback,
                 cancellation_token=token,
+                workers=workers,
+                enable_fragment_reassembly=enable_fragment_reassembly,
+                allow_encrypted_carving=allow_encrypted_carving,
             )
 
             # Persist discovered partitions and candidates
@@ -196,7 +219,9 @@ class SessionService:
                 destination_directory=destination_dir,
                 candidates=selected,
                 collision_policy=collision_policy,
-                work_directory=work_directory,
+                work_directory=work_directory
+                if work_directory is not None
+                else self.work_directory,
                 progress_callback=progress_callback,
             )
 

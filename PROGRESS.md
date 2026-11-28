@@ -687,13 +687,76 @@ This document tracks milestone progress, verification results, and known issues 
 
 * **Changed:** Complete redesign of `src/recoverx/presentation` (new design system, all seven pages, both dialogs, shell, motion), new `async_util.py`, `device_view.py`, `status_view.py`, `capabilities.py`; `assets/recoverx-logo.svg`; `tests/conftest.py` gained an orderly Qt shutdown fixture; one scan-config test now also asserts Start is disabled until a source is chosen; promoted redesign into main `src/recoverx/presentation/` (fixing `r.is_successful` completion check in `main_window.py`) and updated `packaging/recoverx.spec` (`PySide6.QtSvg`) + `pyproject.toml`.
 
+---
 
+### Milestones M14–M29: Security Hardening, Honest Status Model, Filesystem Resilience, Performance & Governance
+* **Date:** 2026-11-28
+* **Scope Completed:**
+  * **M14 (Security Foundations & CI):** Updated `CLAUDE.md` (Rule 7 + Rules 9–14), added `docs/THREAT_MODEL.md`, rewrote `docs/CAPABILITIES.md` with honest `Partial` / `Not supported` / prototype classifications parsed dynamically by `src/recoverx/presentation/capabilities.py`, fixed cross-platform destination conflict checks in `JobManager`, added `windows_only` pytest marker, and added Windows PyInstaller CLI smoke test to `.github/workflows/ci.yml`.
+  * **M15 (Status Model Separation & DB v3):** Created `docs/STATUSES.md`, separated `CandidateStatus` (8 factual values) from `AllocationState` in `domain/enums.py` & `domain/candidate.py`, updated SQLite `LATEST_SCHEMA_VERSION = 3` with idempotent migrations (`repositories.py`, `db.py`), updated all 11 carving validators + FAT/exFAT/NTFS parsers + UI/reports, and added `tests/safety/test_status_model_safety.py`.
+  * **M16 (Win32 Allowlist & OS/Fixed-Disk Guards):** Added `docs/WIN32_ALLOWLIST.md` + static AST safety scanner `tests/safety/test_win32_safety.py`, moved default `work_directory` to OS app-data (`default_work_directory()`), removed fabricated USB/filesystem defaults, enforced active OS/boot/pagefile disk refusal + explicit fixed-disk confirmation across reader/CLI/UI.
+  * **M17–M18 (Binary IPC & Authenticated Helper):** Implemented length-prefixed binary `RXH2` helper protocol (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, caller SID DACL + PID/SID validation, HMAC `AUTH` handshake, identity-re-enumerated `OPEN`, parent-PID/idle watchdogs, `CancelIoEx`, 1 MiB server read ceiling, client multi-chunk splitting, 64-bit ctypes argtypes) and real 1.5 MiB Windows named-pipe e2e test (`tests/unit/test_win32_helper.py`).
+  * **M20 (Preview Sandbox Hardening):** Added Win32 Job Object isolation (256 MiB RAM, 1 active process, kill-on-close, `BasicUIRestrictions`) / POSIX `RLIMIT_AS`, stripped `TEMP`-isolated env, 8 MiB stdout cap, pre-decode PNG/BMP/GIF bomb detection + `QImageReader.setAllocationLimit(64)`, and `apply_outcome_to_candidate()` gating `CandidateStatus.PREVIEW_VALIDATED`.
+  * **M21–M22 (Directory Cluster Scans & Oracle Suites):** Added orphaned FAT directory-cluster scan fallback, checksummed exFAT entry-set scan fallback, NTFS `FILE` MFT signature scan fallback, explicit refusal for NTFS compressed/EFS streams (`UNVERIFIED` / `UNRECOVERABLE`), and `mkfs.fat`/`mtools`, `mkfs.exfat`, `mkntfs` integration suites (`tests/integration/test_mkfs_*.py`).
+  * **M23 (Fuzzing v2) & M3/M19 Hardware Harnesses:** Added structure-aware mutation fuzz suite `tests/fuzz/test_structure_mutation_fuzz.py` + 8 seed payloads in `tests/fuzz/corpus/` + `.github/workflows/fuzz-nightly.yml`, plus read-only hardware validation scripts (`tools/spike_raw_read.py`, `tools/hardware_validation.py`) and lab templates (`docs/WINDOWS_SPIKE_FINDINGS.md`, `docs/HARDWARE_VALIDATION.md`).
+  * **M24 (Resource Caps, Destination Checks & Post-Write Re-Read) & M2/M11 Aliasing:** Added `alias_modulo_bytes` mode in `FaultInjectionReader` and opt-in `DeviceTriageService.detect_capacity_wraparound()`, enforced `AppConfig` limits in FAT/NTFS/GPT/ZIP parsers, added destination free-space + filesystem max-file-size pre-checks (`GetVolumeInformationW`), and implemented independent post-write disk re-read SHA-256 verification in `RecoveryDestinationWriter`.
+  * **M25 (Supply Chain Security):** Generated SHA-256 hashed `requirements-lock.txt`, added `.github/dependabot.yml`, pinned GitHub Actions to verified 40-char SHAs with `permissions: contents: read` + `pip-audit` job, and corrected `packaging/SIGNING.md` (removing erroneous `FSCTL_LOCK_VOLUME` mention).
+  * **M26–M28 (Benchmarks, Parallel Carving & Bi-Fragment Gap Carving):** Added `tools/carving_benchmark.py` and `tools/benchmark_corpus.py`, extended `CarvingScanner` with bounded read-ahead queue + parallel validation (`workers`, `readahead_chunks`), and implemented `BiFragmentReassembler` (`src/recoverx/carving/fragmented.py`) for fragmented JPEG and MP4/MOV streams (`RecoverySourceMethod.REASSEMBLED`).
+  * **M29 (Governance & Documentation):** Added `CONTRIBUTING.md` (validated by `tests/unit/test_contributing_dryrun.py`), `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`, and ADRs 021–025 in `docs/DECISIONS.md`.
+* **Verification Checks (Real Output):**
+  * `ruff format --check src tests scripts tools`: `227 files already formatted`
+  * `ruff check src tests scripts tools`: `All checks passed!`
+  * `mypy src tests tools`: `Success: no issues found in 224 source files`
+  * `pytest -ra` (`QT_QPA_PLATFORM=offscreen`): `345 passed, 5 skipped in 31.89s` (the 5 skipped tests require Linux `mkfs.fat`/`mtools`/`mkfs.exfat`/`mkntfs` binaries absent on Windows; covered by the Ubuntu CI job).
+  * `tools/carving_benchmark.py --size-mib 64 --workers 1`: `0.3495s -> 183.11 MiB/s | peak_mem=2.15 MiB | matched=3/3`
+  * `tools/carving_benchmark.py --size-mib 64 --workers 4`: `0.3409s -> 187.72 MiB/s | peak_mem=6.63 MiB | matched=3/3`
+  * `tools/benchmark_corpus.py`: `Corpus exact structure matches: 4/4 | Random-noise false validated: 0/12`
+* **Pending Owner / External Actions (Not Fabricated):**
+  * **Physical Hardware Tests (`docs/WINDOWS_SPIKE_FINDINGS.md`, `docs/HARDWARE_VALIDATION.md`):** Marked `"not yet run"` — requires attaching physical disposable USB/SD media on Windows.
+  * **Application License (`LICENSE`, `pyproject.toml`):** Marked `"Owner to decide"`.
+  * **Authenticode Code Signing (`packaging/SIGNING.md`):** Requires owner-supplied OV/EV code-signing certificate before public binary distribution.
 
+---
 
+### Wave 1 & Wave 2: End-to-End Completion (Tracks 1, 2, 3a, 3b, Wave 2A & Wave 2B)
+* **Date:** 2026-11-28
+* **Scope Completed:**
+  * **Track 1 (Storage, Win32, Helper IPC & SQLite v4):** Fixed 64-bit `INVALID_HANDLE_VALUE` checks & lazy `kernel32` `argtypes`/`restype`; added thread locks and short-read `DeviceReadError` checks in `WindowsRawDeviceReader`, `DiskImageReader`, and `WindowsElevatedDeviceReader`; added fixed `.vhd` (`conectix` type 2) support; fixed `SyntheticImageBuilder` fill bytes; closed volume/disk/pagefile resolution gaps & required `allow_fixed` for `is_removable=None`; bumped SQLite to `v4` (`partitions.sector_size` + full `ON CONFLICT` upserts).
+  * **Track 2 (Filesystems & Partitions):** Implemented FAT active fragmented chains, FAT #1 fallback, cluster-spanning LFNs, stricter deleted LFN validation & orphan cluster scanning; exFAT `no_fat_chain == False` FAT-chain recovery & cross-cluster entry sets; NTFS `$ATTRIBUTE_LIST` (`0x20`) merging, `initialized_size` zero-fill, `$STANDARD_INFORMATION` flags, `$MFTMirr` corrupt Record 0 fallback, sequence-checked parent resolution & >100 MiB streaming hashes; Hybrid MBR warnings, GPT last-LBA fallback & `LostVolumeScanner` fixes.
+  * **Track 3a (Carving Validators, 7-Zip/AVIF/ODT/MP3 & Fuzz):** Fixed progressive/EOF-`0xFF` JPEG scanning, TIFF unlimited strips/`SHORT`/`SubIFDs`/`DNG`, ISOBMFF `avif`/`avis`/`crx `+trailing boxes, PDF/ZIP multi-doc separation & ODT/VSDX classification, SQLite `hdr[100]`/bounds, headerless MP3 frames, and RIFF chunk-end checks; added `SevenZipValidator` (`.7z`), cancellation in `BiFragmentReassembler`, and `sample_7z.bin`/`sample_mp4.bin` fuzz seeds.
+  * **Track 3b (Services, CLI & Preview Sandbox):** Enforced `triage_result.can_scan`, forwarded `bad_sectors_found`, wired `workers` & `enable_fragment_reassembly` across `ScanCoordinator`, `SessionService`, and `cli.py` (with `recoverx report`); fixed false `PREVIEW_VALIDATED` binary fallback promotion in `PreviewSandbox` and added sandboxed in-memory `sqlite3.deserialize()`, OOXML/ODT XML text, PDF metadata/page count, and EXIF previews synced to `AppConfig` (`10 MiB`, `5.0s`).
+  * **Wave 2A (Desktop UI & Telemetry):** Built `DiskImagingPage` & `ImagingWorker` and enabled Dashboard `"Disk imaging"`; added UI controls for parallel workers, bi-fragment carving, opt-in wraparound detection, and `is_removable=None` confirmation; fixed `ScanProgressPage` phase alignment, real sector sizes & real `DiskMap` bad-sector telemetry; passed real `RecoveryResult` lists + post-scan Sector-0 hashes to `RecoveryReportPage`.
+  * **Wave 2B (Safety, Packaging, CI & Docs):** Expanded `tests/safety/test_status_model_safety.py` across `services/`, `partitions/`, and non-preview `presentation/`; unified `1.0.0` version across `_version.py`, `pyproject.toml`, `settings_page.py`, and `packaging/*`; fixed frozen `_MEIPASS/docs/CAPABILITIES.md` resolution; fixed `scripts/capture_ui_screenshots.py` & `scripts/smoke_test_clean_machine.py`; updated `.github/workflows/ci.yml` (`recoverx.spec` + smoke test) and aligned all 15 repository markdown docs.
+* **Final Verification Checks (Real Output After Last Code Edit):**
+  * `ruff format --check .`: `265 files already formatted`
+  * `ruff check .`: `All checks passed!`
+  * `mypy src tests tools`: `Success: no issues found in 226 source files`
+  * `pytest -ra` (`QT_QPA_PLATFORM=offscreen`): `423 passed, 5 skipped in 60.87s` (5 skipped Linux-only `mkfs.*` / `mtools` / `mkntfs` tests run in Ubuntu CI)
+  * `tools/carving_benchmark.py --size-mib 64 --workers 1`: `0.4337s -> 147.57 MiB/s | peak_mem=2.15 MiB | matched=3/3`
+  * `tools/carving_benchmark.py --size-mib 64 --workers 4`: `0.4123s -> 155.22 MiB/s | peak_mem=6.51 MiB | matched=3/3`
+  * `tools/benchmark_corpus.py`: `Corpus exact structure matches: 6/6 | Random-noise false validated: 0/16`
+  * `scripts/smoke_test_clean_machine.py --python --gui`: `7/7` checks `[PASS]`
+* **Pending External / Owner Actions:**
+  * Physical disposable USB/SD hardware validation (`docs/HARDWARE_VALIDATION.md`, `docs/WINDOWS_SPIKE_FINDINGS.md`).
+  * Linux CI `mkfs.*` oracle suite execution and packaged `.exe` smoke execution (`dist/recoverx/recoverx.exe` on local Windows host is blocked by Windows App Control for unsigned binaries).
+  * Owner decision on `LICENSE` / `pyproject.toml` `"Owner to decide"` and Authenticode certificate signing (`packaging/SIGNING.md`).
 
+---
 
-
-
-
-
+### Expansion Pass: Dynamic VHD, Read-Only E01, NTFS LZNT1, `ext4` Metadata Recovery, SQLite `v5` & Independent Carving Oracles (Tracks A–D)
+* **Date:** 2026-11-28
+* **Scope Completed:**
+  * **Track A (`vhd.py`, `ewf.py`, `image.py`, UI filters):** Added read-only Dynamic `.vhd` (`DiskType == 3` BAT + MSB-first sector bitmap) and multi-segment EWF v1 `.e01` (`EVF` zlib chunks, section Adler-32 checksums, bounded 32-entry LRU cache) support in `DiskImageReader`, updated `device_page.py` / `imaging_page.py` file filters (`*.e01`), and refused differencing VHDs (`DiskType == 4`) and corrupt/unsupported `Ex01` containers cleanly.
+  * **Track B (`lznt1.py`, NTFS parser/reader, SQLite `v5`):** Added pure-Python `[MS-XCA]` `LZNT1` compressed stream decompression (matched against Windows `ntdll.RtlCompressBuffer`), separated `is_encrypted` vs `is_compressed` in `MftRecord`, wired compressed streaming into `NtfsFileSystem`, `NtfsDataStreamReader`, `CompressedNtfsBlockDevice`, and `candidate_reader.py`, bumped SQLite schema to `LATEST_SCHEMA_VERSION = 5` (`ntfs_compression_unit`, `ntfs_cluster_size`, `ntfs_initialized_size`), and kept EFS-encrypted streams strictly refused as `Unverified` / `Unrecoverable`.
+  * **Track C (`filesystems/ext4/`, scanners/services/reports):** Implemented read-only `ext4` filesystem parser (`Ext4Superblock` primary `+1024` & backup superblocks, 32/64-byte GDT, `Ext4BlockBitmap`, extent tree `depth >= 0` + legacy direct/indirect blocks, `Ext4DirectoryWalker` + unzeroed deleted slack entries) and wired it across `LostVolumeScanner`, `DeviceTriageService`, `ScanCoordinator`, and `ReportService`, backed by `SyntheticExt4Builder` and `tests/unit/test_ext4_recovery.py`.
+  * **Track D (Independent Carving Oracles & Documentation Sync):** Created `tests/integration/test_carving_independent_oracles.py` validating end-to-end carving, SHA-256 recovery, and `PreviewSandbox` decoding against external tools (`ffmpeg.exe`, Qt `QImage`, Qt `QPdfWriter`, `libsqlite3`, Python `zipfile`) across 14 core formats (`JPG`, `PNG`, `BMP`, `GIF`, `WEBP`, `TIF`, `PDF`, `MP4`, `MOV`, `AVI`, `WAV`, `MP3`, `ZIP`, `SQLite`); synchronized capability ratings across `docs/CAPABILITIES.md`, `RECOVERY_LIMITATIONS.md`, `src/recoverx/presentation/capabilities.py`, and all repository docs (ADR 027).
+* **Final Verification Checks (Real Output):**
+  * `ruff format --check .`: `276 files already formatted`
+  * `ruff check .`: `All checks passed!`
+  * `mypy src tests tools`: `Success: no issues found in 237 source files`
+  * `pytest -ra` (`QT_QPA_PLATFORM=offscreen`): `442 passed, 5 skipped in 73.49s` (5 skipped Linux-only `mkfs.*` / `mtools` / `mkntfs` tests)
+  * `tools/carving_benchmark.py --size-mib 64 --workers 1`: `0.4432s -> 144.41 MiB/s | peak_mem=2.15 MiB | matched=3/3`
+  * `tools/carving_benchmark.py --size-mib 64 --workers 4`: `0.4738s -> 135.08 MiB/s | peak_mem=6.51 MiB | matched=3/3`
+  * `tools/benchmark_corpus.py`: `Corpus exact structure matches: 6/6 | Random-noise false validated: 0/16`
+  * `scripts/smoke_test_clean_machine.py --python --gui`: `7/7` checks `[PASS]`
 

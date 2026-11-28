@@ -20,6 +20,7 @@ class LocatedFatEntry:
 
     entry: FatDirEntry
     parent_path: str
+    is_orphaned_cluster: bool = False
 
     @property
     def full_path(self) -> str:
@@ -109,6 +110,9 @@ class FatDirectoryWalker:
 
         curr_cluster = start_cluster
         subdirs_to_recurse: list[tuple[int, str]] = []
+        # Carry pending LFN sub-entries across cluster boundaries within this directory
+        lfn_parts: list[FatLfnPart] = []
+        end_marker = [False]
 
         while self.bpb.is_valid_cluster_num(curr_cluster):
             if cancellation_token and cancellation_token.is_cancelled:
@@ -129,11 +133,14 @@ class FatDirectoryWalker:
                 logger.warning("Error reading directory cluster %d: %s", curr_cluster, e)
                 break
 
+            end_marker[0] = False
             for located in self._parse_directory_buffer(
                 buffer=cluster_bytes,
                 parent_path=parent_path,
                 depth=depth,
                 cancellation_token=cancellation_token,
+                lfn_parts=lfn_parts,
+                end_marker=end_marker,
             ):
                 yield located
                 if (
@@ -142,6 +149,9 @@ class FatDirectoryWalker:
                     and self.bpb.is_valid_cluster_num(located.entry.first_cluster)
                 ):
                     subdirs_to_recurse.append((located.entry.first_cluster, located.full_path))
+
+            if end_marker[0]:
+                break
 
             # Move to next cluster in FAT chain
             try:
@@ -170,9 +180,11 @@ class FatDirectoryWalker:
         parent_path: str,
         depth: int,
         cancellation_token: CancellationToken | None,
+        lfn_parts: list[FatLfnPart] | None = None,
+        end_marker: list[bool] | None = None,
     ) -> Iterator[LocatedFatEntry]:
         """Parse raw directory entries from a sector or cluster buffer."""
-        lfn_parts: list[FatLfnPart] = []
+        active_lfn_parts = lfn_parts if lfn_parts is not None else []
         subdirs_to_recurse: list[tuple[int, str]] = []
 
         for offset in range(0, len(buffer), 32):
@@ -189,7 +201,9 @@ class FatDirectoryWalker:
             first_byte = chunk[0]
             if first_byte == 0x00:
                 # 0x00 marks end of active directory entries in this directory
-                lfn_parts.clear()
+                active_lfn_parts.clear()
+                if end_marker is not None:
+                    end_marker[0] = True
                 break
 
             attr = chunk[11]
@@ -198,12 +212,12 @@ class FatDirectoryWalker:
             if (attr & 0x0F) == 0x0F:
                 lfn = parse_lfn_entry(chunk, 0)
                 if lfn is not None:
-                    lfn_parts.append(lfn)
+                    active_lfn_parts.append(lfn)
                 continue
 
             # Standard 8.3 entry
-            entry = FatDirEntry.parse_raw(chunk, 0, lfn_parts)
-            lfn_parts.clear()
+            entry = FatDirEntry.parse_raw(chunk, 0, active_lfn_parts)
+            active_lfn_parts.clear()
 
             if entry is None or entry.is_volume_id:
                 continue
@@ -237,3 +251,74 @@ class FatDirectoryWalker:
                 depth=depth + 1,
                 cancellation_token=cancellation_token,
             )
+
+    def scan_orphaned_directory_clusters(
+        self,
+        cancellation_token: CancellationToken | None = None,
+        max_clusters: int = 200_000,
+    ) -> Iterator[LocatedFatEntry]:
+        """Scan data clusters for surviving FAT subdirectories after root/FAT wipe."""
+        limit = min(self.bpb.total_clusters, max_clusters)
+        clus_sz = self.bpb.cluster_size_bytes
+        if clus_sz < 64 or limit <= 0:
+            return
+
+        clusters_per_chunk = max(1, (1024 * 1024) // clus_sz)
+        offset_idx = 0
+
+        while offset_idx < limit:
+            if cancellation_token and cancellation_token.is_cancelled:
+                return
+
+            batch_count = min(clusters_per_chunk, limit - offset_idx)
+            first_clus = 2 + offset_idx
+            batch_off = self.bpb.cluster_to_byte_offset(first_clus)
+            avail = self.reader.size_bytes - batch_off
+            if avail < clus_sz:
+                break
+            max_fit = min(batch_count, avail // clus_sz)
+
+            batch_buf: bytes | None = None
+            try:
+                batch_buf = self.reader.read_at(batch_off, max_fit * clus_sz)
+            except Exception:
+                batch_buf = None
+
+            for local_i in range(max_fit):
+                if cancellation_token and cancellation_token.is_cancelled:
+                    return
+                cluster_num = first_clus + local_i
+                if cluster_num in self.visited_clusters:
+                    continue
+
+                if batch_buf is not None:
+                    start = local_i * clus_sz
+                    buf = batch_buf[start : start + clus_sz]
+                else:
+                    try:
+                        buf = self.reader.read_at(
+                            self.bpb.cluster_to_byte_offset(cluster_num), clus_sz
+                        )
+                    except Exception:
+                        continue
+
+                if len(buf) < 64:
+                    continue
+                # Require genuine '.' and '..' FAT subdirectory entries at offsets 0 and 32
+                has_dot = buf[0:11] == b".          " and (buf[11] & 0x10) != 0
+                has_dotdot = buf[32:43] == b"..         " and (buf[43] & 0x10) != 0
+                if not (has_dot and has_dotdot):
+                    continue
+
+                self.visited_clusters.add(cluster_num)
+                lost_dir_name = f"LostDir_C{cluster_num}"
+                for loc in self._parse_directory_buffer(
+                    buffer=buf,
+                    parent_path=lost_dir_name,
+                    depth=1,
+                    cancellation_token=cancellation_token,
+                ):
+                    loc.is_orphaned_cluster = True
+                    yield loc
+
+            offset_idx += max_fit

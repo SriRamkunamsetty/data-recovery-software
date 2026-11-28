@@ -90,6 +90,51 @@ class RecoveryDestinationWriter:
 
         actual_hash = hasher.hexdigest()
 
+        # Post-write verification: re-read staged file independently from disk before atomic rename
+        reread_hasher = hashlib.sha256()
+        reread_bytes = 0
+        try:
+            with open(temp_path, "rb") as rf:
+                while True:
+                    buf = rf.read(self.chunk_size)
+                    if not buf:
+                        break
+                    reread_hasher.update(buf)
+                    reread_bytes += len(buf)
+        except OSError as exc:
+            if temp_path.exists():
+                with contextlib.suppress(OSError):
+                    temp_path.unlink()
+            return RecoveryResult(
+                candidate_id=candidate.candidate_id,
+                destination_path=str(final_destination_path),
+                bytes_written=0,
+                status="failed",
+                hash_verified=False,
+                expected_sha256=candidate.sha256_hash,
+                actual_sha256=actual_hash,
+                error_message=f"Post-write disk re-read failed: {exc}",
+            )
+
+        reread_hash = reread_hasher.hexdigest()
+        if reread_bytes != bytes_written or reread_hash != actual_hash:
+            if temp_path.exists():
+                with contextlib.suppress(OSError):
+                    temp_path.unlink()
+            return RecoveryResult(
+                candidate_id=candidate.candidate_id,
+                destination_path=str(final_destination_path),
+                bytes_written=0,
+                status="failed",
+                hash_verified=False,
+                expected_sha256=candidate.sha256_hash,
+                actual_sha256=reread_hash,
+                error_message=(
+                    f"Post-write disk verification mismatch! Stream SHA-256: {actual_hash}, "
+                    f"Disk re-read SHA-256: {reread_hash}"
+                ),
+            )
+
         # SHA-256 verification against candidate record
         hash_verified = True
         if candidate.sha256_hash and actual_hash.lower() != candidate.sha256_hash.lower():

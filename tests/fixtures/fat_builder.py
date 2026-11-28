@@ -48,12 +48,12 @@ class SyntheticFatBuilder:
         self,
         fs_type: FileSystemType = FileSystemType.FAT32,
         volume_label: str = "TEST_FAT",
+        bytes_per_sector: int = 512,
     ) -> None:
         self.fs_type = fs_type
         self.volume_label = volume_label
-        self._files_to_add: list[
-            tuple[str, str, bytes, bool, bool]
-        ] = []  # (name, subpath, content, is_deleted, is_overwritten)
+        self.bytes_per_sector = bytes_per_sector
+        self._files_to_add: list[tuple[str, str, bytes, bool, bool, bool, int, int, int, int]] = []
 
     def add_file(
         self,
@@ -62,18 +62,36 @@ class SyntheticFatBuilder:
         subpath: str = "",
         is_deleted: bool = False,
         is_overwritten: bool = False,
+        fragmented: bool = False,
+        crt_date: int = 0,
+        crt_time: int = 0,
+        wrt_date: int = 0,
+        wrt_time: int = 0,
     ) -> "SyntheticFatBuilder":
         """Queue a file for inclusion in the generated image."""
-        self._files_to_add.append((filename, subpath, content, is_deleted, is_overwritten))
+        self._files_to_add.append(
+            (
+                filename,
+                subpath,
+                content,
+                is_deleted,
+                is_overwritten,
+                fragmented,
+                crt_date,
+                crt_time,
+                wrt_date,
+                wrt_time,
+            )
+        )
         return self
 
     def build(self, output_path: Path) -> SyntheticFatManifest:
         """Assemble the complete disk image and return its manifest."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        bytes_per_sec = 512
+        bytes_per_sec = self.bytes_per_sector
         if self.fs_type == FileSystemType.FAT12:
-            total_sectors = 2880  # 1.44 MB standard floppy
+            total_sectors = 2880  # 1.44 MB standard floppy (512B)
             sec_per_clus = 1
             rsvd_sec = 1
             num_fats = 2
@@ -84,7 +102,7 @@ class SyntheticFatBuilder:
             bk_boot_sec = 0
         elif self.fs_type == FileSystemType.FAT16:
             total_sectors = 32768  # 16 MB
-            sec_per_clus = 4  # 2048 byte clusters
+            sec_per_clus = 4  # 2048 byte clusters (at 512B)
             rsvd_sec = 1
             num_fats = 2
             root_entries = 512
@@ -93,8 +111,8 @@ class SyntheticFatBuilder:
             root_clus = 0
             bk_boot_sec = 0
         else:  # FAT32
-            total_sectors = 131072  # 64 MB
-            sec_per_clus = 1  # 512 byte clusters -> 128992 clusters (qualifies as FAT32 >= 65525)
+            total_sectors = 131072
+            sec_per_clus = 1  # >= 65525 clusters
             rsvd_sec = 32
             num_fats = 2
             root_entries = 0
@@ -162,6 +180,12 @@ class SyntheticFatBuilder:
         fat2_offset = (rsvd_sec + fat_sz) * bytes_per_sec
         fat_bytes = bytearray(fat_sz * bytes_per_sec)
 
+        eoc_val = (
+            0x0FFFFFFF
+            if self.fs_type == FileSystemType.FAT32
+            else (0xFFFF if self.fs_type == FileSystemType.FAT16 else 0x0FFF)
+        )
+
         # Cluster 0 and 1 initial values
         if self.fs_type == FileSystemType.FAT12:
             self._set_fat_entry(fat_bytes, 0, 0x0FF8)
@@ -172,8 +196,7 @@ class SyntheticFatBuilder:
         else:  # FAT32
             self._set_fat_entry(fat_bytes, 0, 0x0FFFFFF8)
             self._set_fat_entry(fat_bytes, 1, 0x0FFFFFFF)
-            # Allocate root cluster 2
-            self._set_fat_entry(fat_bytes, 2, 0x0FFFFFFF)
+            self._set_fat_entry(fat_bytes, 2, eoc_val)
 
         # 3. Allocate and Write Files
         next_free_cluster = 3 if self.fs_type == FileSystemType.FAT32 else 2
@@ -183,46 +206,52 @@ class SyntheticFatBuilder:
         def get_cluster_byte_offset(c: int) -> int:
             return (first_data_sec + ((c - 2) * sec_per_clus)) * bytes_per_sec
 
-        for filename, subpath, content, is_del, is_overwritten in self._files_to_add:
+        for (
+            filename,
+            subpath,
+            content,
+            is_del,
+            is_overwritten,
+            fragmented,
+            crt_date,
+            crt_time,
+            wrt_date,
+            wrt_time,
+        ) in self._files_to_add:
             content_size = len(content)
             clusters_needed = (
                 (content_size + cluster_size - 1) // cluster_size if content_size > 0 else 0
             )
 
-            file_first_cluster = next_free_cluster if clusters_needed > 0 else 0
-
-            # Write content to data clusters
+            allocated_clusters: list[int] = []
             if clusters_needed > 0:
+                stride = 2 if (fragmented and not is_del and clusters_needed > 1) else 1
                 for idx in range(clusters_needed):
-                    clus = file_first_cluster + idx
-                    clus_off = get_cluster_byte_offset(clus)
-                    chunk_start = idx * cluster_size
-                    chunk = content[chunk_start : chunk_start + cluster_size]
-                    image[clus_off : clus_off + len(chunk)] = chunk
+                    clus = next_free_cluster
+                    allocated_clusters.append(clus)
+                    if stride == 2 and idx < clusters_needed - 1:
+                        # Reserve gap cluster so it stays visibly non-contiguous
+                        self._set_fat_entry(fat_bytes, clus + 1, eoc_val)
+                    next_free_cluster += stride
 
-                    # Update FAT chain
-                    is_last_clus = idx == (clusters_needed - 1)
-                    next_ptr = (
-                        (
-                            0x0FFFFFFF
-                            if self.fs_type == FileSystemType.FAT32
-                            else (0xFFFF if self.fs_type == FileSystemType.FAT16 else 0x0FFF)
-                        )
-                        if is_last_clus
-                        else (clus + 1)
-                    )
+            file_first_cluster = allocated_clusters[0] if allocated_clusters else 0
 
-                    if not is_del:
-                        # Active file: record chain in FAT table
-                        self._set_fat_entry(fat_bytes, clus, next_ptr)
-                    elif is_overwritten and idx == 0:
-                        # Overwritten file: first cluster is allocated to another chain!
-                        self._set_fat_entry(fat_bytes, clus, 0x00000004)
-                    else:
-                        # Deleted file: chain is cleared (0)
-                        self._set_fat_entry(fat_bytes, clus, 0)
+            # Write content to data clusters and wire FAT chain
+            for idx, clus in enumerate(allocated_clusters):
+                clus_off = get_cluster_byte_offset(clus)
+                chunk_start = idx * cluster_size
+                chunk = content[chunk_start : chunk_start + cluster_size]
+                image[clus_off : clus_off + len(chunk)] = chunk
 
-                next_free_cluster += clusters_needed
+                is_last_clus = idx == (len(allocated_clusters) - 1)
+                next_ptr = eoc_val if is_last_clus else allocated_clusters[idx + 1]
+
+                if not is_del:
+                    self._set_fat_entry(fat_bytes, clus, next_ptr)
+                elif is_overwritten and idx == 0:
+                    self._set_fat_entry(fat_bytes, clus, 0x00000004)
+                else:
+                    self._set_fat_entry(fat_bytes, clus, 0)
 
             # Generate Directory Entries (LFNs + 8.3 entry)
             dir_entries_bytes = self._create_dir_entries(
@@ -230,6 +259,10 @@ class SyntheticFatBuilder:
                 first_cluster=file_first_cluster,
                 file_size=content_size,
                 is_deleted=is_del,
+                crt_date=crt_date,
+                crt_time=crt_time,
+                wrt_date=wrt_date,
+                wrt_time=wrt_time,
             )
             root_dir_entries.extend(dir_entries_bytes)
 
@@ -246,10 +279,25 @@ class SyntheticFatBuilder:
                 )
             )
 
-        # Write root directory into image
+        # Write root directory into image (supporting multi-cluster FAT32 root if needed)
         if self.fs_type == FileSystemType.FAT32:
-            root_off = get_cluster_byte_offset(root_clus)
-            image[root_off : root_off + len(root_dir_entries)] = root_dir_entries
+            if len(root_dir_entries) <= cluster_size:
+                root_off = get_cluster_byte_offset(root_clus)
+                image[root_off : root_off + len(root_dir_entries)] = root_dir_entries
+            else:
+                dir_clusters_needed = (len(root_dir_entries) + cluster_size - 1) // cluster_size
+                dir_clusters = [root_clus] + [
+                    next_free_cluster + i for i in range(dir_clusters_needed - 1)
+                ]
+                next_free_cluster += dir_clusters_needed - 1
+                for idx, dclus in enumerate(dir_clusters):
+                    is_last = idx == len(dir_clusters) - 1
+                    self._set_fat_entry(
+                        fat_bytes, dclus, eoc_val if is_last else dir_clusters[idx + 1]
+                    )
+                    slice_bytes = root_dir_entries[idx * cluster_size : (idx + 1) * cluster_size]
+                    d_off = get_cluster_byte_offset(dclus)
+                    image[d_off : d_off + len(slice_bytes)] = slice_bytes
         else:
             root_off = (rsvd_sec + (num_fats * fat_sz)) * bytes_per_sec
             image[root_off : root_off + len(root_dir_entries)] = root_dir_entries
@@ -294,6 +342,10 @@ class SyntheticFatBuilder:
         first_cluster: int,
         file_size: int,
         is_deleted: bool,
+        crt_date: int = 0,
+        crt_time: int = 0,
+        wrt_date: int = 0,
+        wrt_time: int = 0,
     ) -> bytearray:
         """Construct LFN entries and short directory entry for a file."""
         entries = bytearray()
@@ -349,6 +401,8 @@ class SyntheticFatBuilder:
             raw_name[0] = 0xE5
         short_entry[0:11] = raw_name
         short_entry[11] = 0x20  # ATTR_ARCHIVE
+        struct.pack_into("<HH", short_entry, 14, crt_time, crt_date)
+        struct.pack_into("<HH", short_entry, 22, wrt_time, wrt_date)
 
         # First cluster HI/LO
         fst_hi = (first_cluster >> 16) & 0xFFFF

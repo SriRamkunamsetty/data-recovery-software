@@ -6,6 +6,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Self
 
+from recoverx.config import AppConfig
 from recoverx.domain.partition import PartitionInfo
 from recoverx.infrastructure.storage.base import (
     DeviceClosedError,
@@ -235,8 +236,9 @@ class GptParser:
         )
 
         # 2. Determine Backup GPT LBA
-        backup_lba = total_sectors - 1
-        if primary_header is not None and 0 < primary_header.backup_lba < total_sectors:
+        fallback_lba = total_sectors - 1
+        backup_lba = fallback_lba
+        if primary_header is not None and 1 < primary_header.backup_lba < total_sectors:
             backup_lba = primary_header.backup_lba
 
         # Read and parse Backup GPT
@@ -246,6 +248,20 @@ class GptParser:
             sector_size=sector_size,
             is_backup=True,
         )
+
+        # If primary header's backup_lba pointed somewhere wrong/corrupt, also check last LBA
+        if not backup_valid and backup_lba != fallback_lba:
+            fb_header, fb_entries, fb_valid = cls._read_gpt_at_lba(
+                reader=reader,
+                header_lba=fallback_lba,
+                sector_size=sector_size,
+                is_backup=True,
+            )
+            if fb_valid or (backup_header is None and fb_header is not None):
+                backup_header = fb_header
+                backup_entries = fb_entries
+                backup_valid = fb_valid
+                backup_lba = fallback_lba
 
         # 3. Assess GPT Header Health
         if primary_header is None and backup_header is None:
@@ -329,6 +345,13 @@ class GptParser:
         entry_size = prelim.partition_entry_size
 
         if num_entries <= 0 or entry_size < DEFAULT_ENTRY_SIZE:
+            return prelim, [], False
+        if num_entries > AppConfig().max_gpt_partitions:
+            logger.warning(
+                "GPT header declares %d partition entries exceeding safety limit (%d); ignoring",
+                num_entries,
+                AppConfig().max_gpt_partitions,
+            )
             return prelim, [], False
 
         total_array_bytes = num_entries * entry_size

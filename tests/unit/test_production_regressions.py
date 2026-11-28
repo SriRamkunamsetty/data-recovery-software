@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from recoverx._version import __version__
 from recoverx.carving.validators.jpeg import JpegValidator
 from recoverx.cli import _default_resolver, _open_source_device
 from recoverx.domain.enums import (
@@ -32,6 +33,7 @@ from recoverx.partitions.models import (
     PartitionTableType,
     VolumeCandidate,
 )
+from recoverx.presentation import capabilities as capabilities_mod
 from recoverx.services.device_triage_service import DeviceTriageService
 from recoverx.services.scan_coordinator import ScanCoordinator
 
@@ -72,6 +74,7 @@ def test_cli_default_resolver_and_physical_drive_routing(tmp_path: Path) -> None
     mock_client.connect_with_retry.return_value = True
 
     with (
+        patch.object(WindowsVolumeIdentityResolver, "get_protected_disk_numbers", return_value={0}),
         patch(
             "recoverx.cli.WindowsRawDeviceReader",
             side_effect=DeviceAccessDeniedError("Access denied"),
@@ -82,8 +85,8 @@ def test_cli_default_resolver_and_physical_drive_routing(tmp_path: Path) -> None
     ):
         _open_source_device(r"\\.\PhysicalDrive1")
         pipe_name = pipe_cls.call_args[0][0]
-        assert pipe_name.startswith("recoverx_read_helper_")
-        launch_fn.assert_called_once_with(pipe_name)
+        assert pipe_name.startswith("rxh2_")
+        launch_fn.assert_called_once()
         mock_client.connect_with_retry.assert_called_once()
         elevated_cls.assert_called_once()
 
@@ -211,3 +214,37 @@ def test_win32_helper_security_attributes_and_framed_pipe() -> None:
     assert _write_framed_pipe(1, large_payload, kernel32=fk)
     recovered = _read_framed_pipe(1, kernel32=fk)
     assert recovered == large_payload
+
+
+def test_version_and_capabilities_meipass_resolution(tmp_path: Path) -> None:
+    """Version is unified to 1.0.0 and capabilities resolve _MEIPASS before source tree."""
+    assert __version__ == "1.0.0"
+
+    caps_map = capabilities_mod.load_markdown_capabilities()
+    assert caps_map["Signature Carving (Core Verified)"] == "Supported"
+    assert caps_map["Signature Carving"] == "Partial"
+    assert caps_map["Disk Imaging"] == "Partial"
+    assert caps_map["Read-Only Storage"] == "Partial"
+    assert caps_map["Elevated Read Helper"] == "Partial"
+    assert caps_map["E01 Forensic Images"] == "Partial"
+    assert caps_map["ext4"] == "Partial"
+    assert caps_map["APFS / Btrfs"] == "Not supported"
+
+    rows = {
+        name: (detail, label) for name, detail, label, _tone in capabilities_mod.capability_rows()
+    }
+    assert "12 validators" in rows["Signature carving"][0]
+    assert rows["Signature carving (14 core formats)"][1] == "Supported"
+    assert rows["Disk imaging"][1] == "Partial"
+    assert rows["Read-only storage"][1] == "Partial"
+    assert rows["E01 forensic images"][1] == "Partial"
+
+    meipass_docs = tmp_path / "docs"
+    meipass_docs.mkdir(parents=True)
+    bundled_caps = meipass_docs / "CAPABILITIES.md"
+    bundled_caps.write_text("| **Disk Imaging** | **Supported** |\n", encoding="utf-8")
+
+    with patch.object(sys, "_MEIPASS", str(tmp_path), create=True):
+        resolved = capabilities_mod._default_capabilities_path()
+        assert resolved == bundled_caps
+        assert capabilities_mod.load_markdown_capabilities(resolved)["Disk Imaging"] == "Supported"

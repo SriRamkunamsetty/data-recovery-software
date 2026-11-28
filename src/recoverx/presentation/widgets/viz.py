@@ -153,7 +153,7 @@ class ProgressRing(QWidget):
 
 
 class DiskMap(QWidget):
-    """Sector map: scanned cells fill in as the scan advances; the head glows; finds ripple."""
+    """Sector map: scanned cells fill in as the scan advances; bad sectors show in red."""
 
     def __init__(self, rows: int = 7, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -161,21 +161,42 @@ class DiskMap(QWidget):
         self._fraction = 0.0
         self._tone = "primary"
         self._active = False
+        self._bad_sectors = 0
+        self._bad_fractions: list[float] = []
         self._pings: list[float] = []
         self._clock = motion.Loop(self, 1600)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(rows * 15 + 4)
 
-    def set_progress(self, fraction: float, tone: str | None = None) -> None:
-        """Set the scanned fraction (0..1) and optional phase tone."""
+    @property
+    def bad_sectors(self) -> int:
+        """Return the latest recorded bad-sector count."""
+        return self._bad_sectors
+
+    def set_progress(
+        self,
+        fraction: float,
+        tone: str | None = None,
+        bad_sectors: int | None = None,
+    ) -> None:
+        """Set the scanned fraction (0..1), optional phase tone, and bad-sector count."""
         self._fraction = max(0.0, min(1.0, fraction))
         if tone:
             self._tone = tone
+        if bad_sectors is not None:
+            clean_bad = max(0, int(bad_sectors))
+            if clean_bad > self._bad_sectors:
+                self._bad_fractions.append(min(0.9999, self._fraction))
+            elif clean_bad == 0:
+                self._bad_fractions.clear()
+            self._bad_sectors = clean_bad
         self.update()
 
     def reset(self) -> None:
-        """Clear progress and ripples."""
+        """Clear progress, bad-sector markers, and ripples."""
         self._fraction = 0.0
+        self._bad_sectors = 0
+        self._bad_fractions.clear()
         self._pings.clear()
         self.update()
 
@@ -214,17 +235,25 @@ class DiskMap(QWidget):
         base = tone_color(self._tone)
         x0 = (self.width() - (cols * (cell + gap) - gap)) / 2
         pulse = 0.5 + 0.5 * math.sin(self._clock.value * 2 * math.pi) if self._active else 0.6
+        bad_indices = (
+            {min(total - 1, int(f * total)) for f in self._bad_fractions} if total else set()
+        )
+        if self._bad_sectors > 0 and not bad_indices and total > 0:
+            bad_indices.add(min(total - 1, head))
         painter.setPen(Qt.PenStyle.NoPen)
         for i in range(total):
             x = x0 + (i % cols) * (cell + gap)
             y = 2 + (i // cols) * (cell + gap)
-            if i < head:
-                noise = ((i * 2654435761) % 1000) / 1000.0
+            if i in bad_indices and (i <= head or self._fraction >= 1.0):
+                painter.setBrush(qcolor(p.bad, 0.90))
+            elif i < head:
                 dist = head - i
-                alpha = 0.30 + 0.30 * noise + (0.35 * max(0.0, 1 - dist / 18))
-                painter.setBrush(qcolor(base, min(0.95, alpha)))
+                alpha = 0.52 + 0.36 * max(0.0, 1.0 - dist / 14.0)
+                painter.setBrush(qcolor(base, min(0.92, alpha)))
             elif i == head and self._active:
                 painter.setBrush(qcolor(p.accent, 0.6 + 0.4 * pulse))
+            elif i == head and self._fraction >= 1.0:
+                painter.setBrush(qcolor(base, 0.52))
             else:
                 painter.setBrush(qcolor(p.surface3, 0.75))
             painter.drawRoundedRect(QRectF(x, y, cell, cell), 3, 3)

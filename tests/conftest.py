@@ -10,6 +10,16 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip tests marked windows_only when running on non-Windows platforms."""
+    if os.name == "nt":
+        return
+    skip_win = pytest.mark.skip(reason="Requires Windows platform APIs / path semantics")
+    for item in items:
+        if "windows_only" in item.keywords:
+            item.add_marker(skip_win)
+
+
 @pytest.fixture
 def sample_sha256() -> str:
     """A valid 64-character lowercase SHA-256 string for tests."""

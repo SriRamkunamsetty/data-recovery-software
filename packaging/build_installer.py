@@ -1,11 +1,12 @@
 """Automated build script for RecoverX standalone Windows installer & portable zip."""
 
-import os
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+_VERSION = "1.0.0"
 
 
 def create_portable_zip(dist_dir: Path, output_zip: Path) -> None:
@@ -23,8 +24,11 @@ def create_portable_zip(dist_dir: Path, output_zip: Path) -> None:
 
 def build_installer_exe(project_root: Path, payload_zip: Path) -> Path:
     """Build single-file Windows setup executable embedding the payload zip."""
-    print("Building standalone RecoverX-Setup-v0.1.0.exe installer with PyInstaller...")
+    setup_name = f"RecoverX-Setup-v{_VERSION}"
+    print(f"Building standalone {setup_name}.exe installer with PyInstaller...")
     icon_path = project_root / "assets" / "icon.ico"
+    if not icon_path.exists():
+        icon_path = project_root / "packaging" / "icon.ico"
     wizard_script = project_root / "packaging" / "installer_wizard.py"
 
     cmd = [
@@ -35,14 +39,14 @@ def build_installer_exe(project_root: Path, payload_zip: Path) -> Path:
         "--clean",
         "--onefile",
         "--windowed",
-        f"--name=RecoverX-Setup-v0.1.0",
+        f"--name={setup_name}",
         f"--icon={icon_path}",
         f"--add-data={payload_zip};.",
         str(wizard_script),
     ]
 
     subprocess.run(cmd, cwd=str(project_root), check=True)
-    setup_exe = project_root / "dist" / "RecoverX-Setup-v0.1.0.exe"
+    setup_exe = project_root / "dist" / f"{setup_name}.exe"
     if setup_exe.exists():
         size_mb = setup_exe.stat().st_size / (1024 * 1024)
         print(f"Installer executable created successfully: {setup_exe.name} ({size_mb:.2f} MB)")
@@ -56,7 +60,7 @@ def main() -> int:
         print(f"Error: {dist_dir} does not exist. Run packaging/build_exe.py first.")
         return 1
 
-    portable_zip = project_root / "dist" / "RecoverX-v0.1.0-Windows-x64.zip"
+    portable_zip = project_root / "dist" / f"RecoverX-v{_VERSION}-Windows-x64.zip"
     create_portable_zip(dist_dir, portable_zip)
 
     # Copy as payload for installer embedding

@@ -25,22 +25,76 @@ from recoverx.presentation.widgets.viz import DiskMap, ProgressRing
 
 logger = logging.getLogger(__name__)
 
-_PHASES = {
-    "metadata": (
-        "Reading filesystem metadata",
-        "Walking directory tables to find deleted entries with their names.",
+_PHASES: dict[str, tuple[str, str, str]] = {
+    "validating_source": (
+        "Validating source",
+        "Checking source device identity and read-only access.",
         "primary",
     ),
-    "carving": (
-        "Signature carving",
-        "Reading sectors and matching known file signatures, then validating structure.",
-        "accent",
+    "triage": (
+        "Health check",
+        "Inspecting sector 0, partition layout, and encryption signatures.",
+        "primary",
+    ),
+    "analyzing_partitions": (
+        "Analyzing partitions",
+        "Reading MBR, GPT, and searching for lost volume boot sectors.",
+        "primary",
     ),
     "lost_volumes": (
         "Searching for lost volumes",
         "Looking for boot sectors where the partition table is missing.",
         "warn",
     ),
+    "metadata": (
+        "Reading filesystem metadata",
+        "Walking directory tables to find deleted entries with their names.",
+        "primary",
+    ),
+    "metadata_recovery": (
+        "Reading filesystem metadata",
+        "Walking directory tables to find deleted entries with their names.",
+        "primary",
+    ),
+    "metadata_completed": (
+        "Filesystem metadata read",
+        "Finished reading directory tables across detected volumes.",
+        "ok",
+    ),
+    "carving": (
+        "Signature carving",
+        "Reading sectors and matching known file signatures, then validating structure.",
+        "accent",
+    ),
+    "deep_carving": (
+        "Signature carving",
+        "Reading sectors and matching known file signatures, then validating structure.",
+        "accent",
+    ),
+    "merging": (
+        "Merging results",
+        "Deduplicating carved and metadata candidates without discarding metadata.",
+        "primary",
+    ),
+    "completed": (
+        "Scan complete",
+        "All scheduled scan passes have finished.",
+        "ok",
+    ),
+}
+
+_PHASE_STAGE: dict[str, tuple[str, str]] = {
+    "validating_source": ("validating_source", "Validate"),
+    "triage": ("triage", "Triage"),
+    "analyzing_partitions": ("analyzing_partitions", "Partitions"),
+    "lost_volumes": ("lost_volumes", "Lost volumes"),
+    "metadata": ("metadata", "Metadata"),
+    "metadata_recovery": ("metadata", "Metadata"),
+    "metadata_completed": ("metadata", "Metadata"),
+    "carving": ("carving", "Carving"),
+    "deep_carving": ("carving", "Carving"),
+    "merging": ("merging", "Merge"),
+    "completed": ("completed", "Complete"),
 }
 
 
@@ -71,6 +125,7 @@ class ScanProgressPage(Page):
         self._last_candidates = 0
         self._seen_phases: list[str] = []
         self._phase_badges: dict[str, Badge] = {}
+        self._logical_sector_size = 512
         self._finished = False
         self._build()
         self.reset()
@@ -137,6 +192,10 @@ class ScanProgressPage(Page):
         mc.body.addLayout(head)
         self.disk_map = DiskMap(rows=6)
         mc.body.addWidget(self.disk_map)
+        self.bad_sector_summary_lbl = make_label("", "warn", wrap=True)
+        self.bad_sector_summary_lbl.setAccessibleName("Bad sectors summary")
+        self.bad_sector_summary_lbl.hide()
+        mc.body.addWidget(self.bad_sector_summary_lbl)
         self.content_layout.addWidget(mc)
 
         # log
@@ -186,6 +245,11 @@ class ScanProgressPage(Page):
         self.live_lbl.setText("Live" if running else "Idle")
         self.cancel_btn.setEnabled(running)
 
+    def set_sector_size(self, sector_size: int) -> None:
+        """Set the logical sector size (bytes) used to compute byte offsets."""
+        if sector_size > 0:
+            self._logical_sector_size = int(sector_size)
+
     def reset(self) -> None:
         """Reset all counters and state before starting a new scan."""
         self._start_time = time.monotonic()
@@ -211,6 +275,8 @@ class ScanProgressPage(Page):
         self.throughput_lbl.setText("0.0 MB/s")
         self.offset_lbl.setText("Position: sector 0")
         self.disk_map.reset()
+        self.bad_sector_summary_lbl.setText("")
+        self.bad_sector_summary_lbl.hide()
         self.terminal_log.clear()
         self.append_log("INFO", "Source opened read-only.")
         self.append_log("INFO", "Scan started.")
@@ -222,21 +288,33 @@ class ScanProgressPage(Page):
         self.terminal_log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {level:<5} {msg}")
 
     def _note_phase(self, phase: str) -> None:
-        if phase in self._seen_phases:
+        stage_key, badge_label = _PHASE_STAGE.get(
+            phase, (phase, phase.replace("_", " ").capitalize())
+        )
+        tone = _PHASES.get(phase, ("", "", "primary"))[2]
+        if stage_key in self._phase_badges:
+            existing = self._phase_badges[stage_key]
+            existing.set_badge(badge_label, tone)
             return
         if self._seen_phases:
             prev = self._phase_badges.get(self._seen_phases[-1])
             if prev is not None:
-                prev.set_badge(prev.text().replace("● ", ""), "ok")
-        self._seen_phases.append(phase)
-        title = _PHASES.get(phase, (phase.replace("_", " ").capitalize(), "", "primary"))[0]
-        badge = Badge(title, _PHASES.get(phase, ("", "", "primary"))[2], dot=True)
-        self._phase_badges[phase] = badge
+                prev.set_badge(prev.text(), "ok")
+        self._seen_phases.append(stage_key)
+        badge = Badge(badge_label, tone, dot=True)
+        self._phase_badges[stage_key] = badge
         self.phase_row.insertWidget(self.phase_row.count() - 1, badge)
+        title = _PHASES.get(phase, (badge_label, "", tone))[0]
         self.append_log("INFO", f"Phase started: {title}")
 
-    def update_progress(self, progress: ScanProgress) -> None:
+    def update_progress(
+        self,
+        progress: ScanProgress,
+        logical_sector_size: int | None = None,
+    ) -> None:
         """Update metrics from a real ScanProgress."""
+        if logical_sector_size is not None and logical_sector_size > 0:
+            self._logical_sector_size = int(logical_sector_size)
         if not self._finished and not self.cancel_btn.isEnabled():
             self._apply_running(True)
         pct = 0.0
@@ -255,14 +333,28 @@ class ScanProgressPage(Page):
         self.phase_desc.setText(desc)
         self.progress_bar.setValue(int(pct))
         self.radial_ring.set_value(pct)
-        self.radial_ring.set_status_text(title.split()[0])
+        self.radial_ring.set_status_text(
+            "Complete" if progress.phase == "completed" else title.split()[0]
+        )
         scanned, total = format_size(progress.bytes_scanned), format_size(progress.total_bytes)
         self.bytes_lbl.setText(f"{scanned} / {total} ({pct:.1f}%)")
         self.data_read_metric.setText(scanned)
         n = progress.candidates_found
         self.candidates_lbl.setText(f"{n:,} candidate{'s' if n != 1 else ''}")
         self.bad_lbl.setText(f"{progress.bad_sectors_found:,}")
-        self.disk_map.set_progress(pct / 100.0, tone)
+        self.disk_map.set_progress(
+            pct / 100.0,
+            tone,
+            bad_sectors=progress.bad_sectors_found,
+        )
+        if progress.bad_sectors_found > 0:
+            self.bad_sector_summary_lbl.setText(
+                f"{progress.bad_sectors_found:,} unreadable sector(s) encountered — "
+                "marked in red on the sector map."
+            )
+            self.bad_sector_summary_lbl.show()
+        else:
+            self.bad_sector_summary_lbl.hide()
         if n > self._last_candidates:
             self.disk_map.ping()
             self.append_log("FOUND", f"{n - self._last_candidates} new candidate(s), {n:,} total")
@@ -280,7 +372,7 @@ class ScanProgressPage(Page):
             self.eta_lbl.setText(f"About {_format_time(remaining)} left (estimate)")
         else:
             self.eta_lbl.setText("")
+        byte_offset = progress.current_sector * self._logical_sector_size
         self.offset_lbl.setText(
-            f"Position: sector {progress.current_sector:,} (offset "
-            f"0x{progress.current_sector * 512:X})"
+            f"Position: sector {progress.current_sector:,} (offset 0x{byte_offset:X})"
         )

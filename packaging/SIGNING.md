@@ -2,7 +2,9 @@
 
 ## 1. Why Authenticode Signing is Mandatory for RecoverX
 
-RecoverX performs raw physical block device enumeration and block reads (`\\\\.\\PhysicalDriveX`, `FSCTL_LOCK_VOLUME`, `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`) using Windows kernel APIs, and spawns an elevated read helper subprocess.
+**Release Status:** Authenticode code signing requires an owner-supplied commercial OV/EV code-signing certificate; development builds are unsigned.
+
+RecoverX performs read-only physical block device enumeration and sector reads (`\\.\PhysicalDriveX`, `GENERIC_READ`, `IOCTL_STORAGE_QUERY_PROPERTY`, `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`) using approved read-only Windows APIs, and optionally spawns an elevated read helper subprocess.
 
 On modern Windows 10 and Windows 11 systems:
 1. **Windows SmartScreen:** Unsigned executables that request administrative elevation or open raw physical drive handles trigger aggressive SmartScreen warnings (*"Windows protected your PC - Microsoft Defender SmartScreen prevented an unrecognized app from starting"*).

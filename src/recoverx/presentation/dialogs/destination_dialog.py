@@ -22,6 +22,7 @@ from recoverx.infrastructure.storage.resolver import (
 )
 from recoverx.presentation.device_view import format_size
 from recoverx.presentation.widgets.core import Banner, Button, IconBadge, make_label
+from recoverx.services.destination_validator import get_destination_fs_info
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +42,18 @@ class RecoveryDestinationDialog(QDialog):
         total_files: int,
         total_bytes: int,
         parent: Any = None,
+        max_single_file_bytes: int | None = None,
     ) -> None:
         super().__init__(parent)
         self.source_device = source_device
         self.resolver = resolver
         self.total_files = total_files
         self.total_bytes = total_bytes
+        self.max_single_file_bytes = (
+            max_single_file_bytes
+            if max_single_file_bytes is not None
+            else (total_bytes if total_files <= 1 else 0)
+        )
         self.selected_destination: Path | None = None
         self.selected_policy = CollisionPolicy.RENAME
 
@@ -176,6 +183,19 @@ class RecoveryDestinationDialog(QDialog):
             probe_dir = dest_path if dest_path.exists() else dest_path.parent
             if probe_dir.exists():
                 free_bytes = shutil.disk_usage(str(probe_dir)).free
+
+            fs_name, max_fs_file = get_destination_fs_info(probe_dir)
+            if max_fs_file is not None and self.max_single_file_bytes > max_fs_file:
+                self._set_status(
+                    "Filesystem file size limit",
+                    f"Refused: Destination filesystem ({fs_name}) limits single files to "
+                    f"{format_size(max_fs_file)}, smaller than "
+                    f"{format_size(self.max_single_file_bytes)}.",
+                    "bad",
+                    "x",
+                )
+                self.ok_btn.setEnabled(False)
+                return
 
             if free_bytes > 0 and free_bytes < self.total_bytes:
                 self._set_status(

@@ -10,6 +10,8 @@ from recoverx.domain.device import DeviceIdentity, StorageDevice
 class StorageError(Exception):
     """Base exception for all storage and block device errors."""
 
+    win32_error_code: int | None = None
+
 
 class DeviceClosedError(StorageError):
     """Raised when an operation is attempted on a closed block device."""
@@ -45,6 +47,14 @@ class DeviceAlignmentError(StorageError):
 
 class DeviceHangError(StorageError):
     """Raised when an I/O read operation hangs or times out and is cancelled."""
+
+
+class SystemSourceRefusedError(StorageError):
+    """Raised when a system, boot, or active page-file disk is selected as source."""
+
+
+class FixedDiskConfirmationRequiredError(StorageError):
+    """Raised when a non-removable fixed disk is opened without explicit confirmation."""
 
 
 class ReadOnlyBlockDevice(ABC):

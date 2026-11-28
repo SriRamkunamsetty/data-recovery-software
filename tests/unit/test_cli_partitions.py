@@ -66,3 +66,24 @@ def test_cli_partitions_human_readable_table(
     assert "Partition Scheme: MBR" in captured.out
     assert "Discovered 1 partition(s):" in captured.out
     assert "2048" in captured.out
+
+
+def test_cli_partitions_routes_raw_drive_with_allow_fixed(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`recoverx partitions` routes raw drive paths through _open_source_device."""
+    from unittest.mock import patch
+
+    from recoverx.infrastructure.storage.memory import MemoryBlockDevice
+
+    builder = SyntheticPartitionBuilder(total_sectors=4096)
+    builder.add_partition(start_lba=2048, sector_count=1024, name="Raw Part")
+    mem_dev = MemoryBlockDevice(bytes(builder.build_mbr_image()))
+
+    with patch("recoverx.cli._open_source_device", return_value=mem_dev) as open_mock:
+        rc = main(["partitions", r"\\.\PhysicalDrive4", "--allow-fixed-disk", "--json"])
+
+    assert rc == 0
+    open_mock.assert_called_once_with(r"\\.\PhysicalDrive4", allow_fixed=True)
+    data = json.loads(capsys.readouterr().out)
+    assert len(data["partitions"]) == 1

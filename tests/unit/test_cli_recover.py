@@ -121,3 +121,58 @@ def test_cli_recover_exfat_metadata(
     assert out_file.exists()
     assert out_file.name == "ExFatRecovered.png"
     assert out_file.read_bytes() == png_data
+
+
+def test_cli_recover_closes_handle_on_destination_error_and_routes_raw_drive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """_handle_recover closes device handle even if validate_destination_directory raises."""
+    from unittest.mock import patch
+
+    from recoverx.infrastructure.storage.image import DiskImageReader
+    from recoverx.infrastructure.storage.memory import MemoryBlockDevice
+    from recoverx.infrastructure.storage.resolver import DestinationOnSourceError
+
+    img_path = tmp_path / "handle_leak_check.img"
+    img_path.write_bytes(b"\x00" * 16384)
+    opened_readers: list[DiskImageReader] = []
+    orig_reader_cls = DiskImageReader
+
+    def tracked_open(source: str, allow_fixed: bool = False) -> DiskImageReader:
+        r = orig_reader_cls(Path(source))
+        opened_readers.append(r)
+        return r
+
+    with (
+        patch("recoverx.cli._open_source_device", side_effect=tracked_open),
+        patch(
+            "recoverx.cli.validate_destination_directory",
+            side_effect=DestinationOnSourceError("same volume"),
+        ),
+    ):
+        rc = main(["recover", str(img_path), str(tmp_path / "dest")])
+
+    assert rc == 1
+    assert len(opened_readers) == 1
+    assert opened_readers[0].is_closed is True
+    assert "Destination safety error" in capsys.readouterr().err
+
+    mem_dev = MemoryBlockDevice(b"\x00" * 32768)
+    with (
+        patch("recoverx.cli._open_source_device", return_value=mem_dev) as open_mock,
+        patch("recoverx.cli.validate_destination_directory", return_value=tmp_path / "dest"),
+    ):
+        (tmp_path / "dest").mkdir(exist_ok=True)
+        rc_raw = main(
+            [
+                "recover",
+                r"\\.\PhysicalDrive3",
+                str(tmp_path / "dest"),
+                "--allow-fixed-disk",
+                "--workers",
+                "2",
+                "--json",
+            ]
+        )
+        assert rc_raw == 0
+        open_mock.assert_called_once_with(r"\\.\PhysicalDrive3", allow_fixed=True)

@@ -53,6 +53,7 @@ class DashboardPage(Page):
     """Home page of the application."""
 
     start_recovery_requested = Signal()
+    device_clicked = Signal(str)  # device_path
     resume_session_requested = Signal(str)  # session_id
     create_image_requested = Signal()
     view_reports_requested = Signal()
@@ -102,12 +103,12 @@ class DashboardPage(Page):
             ),
             self._action_card(
                 "disk",
-                "neutral",
+                "primary",
                 "Disk imaging",
-                "Copy a failing drive to an image first. Available in the command-line tool.",
-                "recoverx image",
+                "Copy a failing drive to a raw .img file with bad-sector mapping first.",
+                "Image disk",
                 "secondary",
-                None,
+                self.create_image_requested.emit,
             ),
             self._action_card(
                 "chart",
@@ -120,7 +121,7 @@ class DashboardPage(Page):
             ),
         ]
         self.resume_btn: Button = self._action_card_buttons[1]
-        self._action_card_buttons[2].setEnabled(False)
+        self.image_btn: Button = self._action_card_buttons[2]
         host = QWidget()
         host.setLayout(self.actions_grid)
         self.content_layout.addWidget(host)
@@ -289,8 +290,13 @@ class DashboardPage(Page):
         card.body.addWidget(ElidedLabel(f"Filesystem: {row.filesystems}", "caption"))
         if row.note:
             card.body.addWidget(make_label(row.note, "caption", wrap=True))
-        card.clicked.connect(self.start_recovery_requested.emit)
+        device_path = row.path
+        card.clicked.connect(lambda p=device_path: self._on_device_card_clicked(p))
         return card
+
+    def _on_device_card_clicked(self, device_path: str) -> None:
+        self.device_clicked.emit(device_path)
+        self.start_recovery_requested.emit()
 
     # --------------------------------------------------------------- sessions
     def refresh_sessions(self) -> None:

@@ -133,7 +133,7 @@ class BmpValidator(FormatValidator):
         # Check device bounds
         if header_offset + final_size <= device.size_bytes:
             return ValidationResult(
-                status=CandidateStatus.PREVIEW_VALIDATED,
+                status=CandidateStatus.STRUCTURE_VALIDATED,
                 size_bytes=final_size,
                 extension=self.default_extension,
                 notes=f"Valid BMP: {width}x{abs(height)}, {bit_count} bpp, {final_size} bytes",

@@ -4,6 +4,7 @@ import struct
 from dataclasses import dataclass
 from enum import IntEnum
 
+from recoverx.config import AppConfig
 from recoverx.filesystems.base import CorruptedDirectoryError
 
 
@@ -37,7 +38,11 @@ class DataRun:
     is_sparse: bool = False
 
 
-def parse_data_runs(run_bytes: bytes, max_clusters: int = 1 << 48) -> list[DataRun]:
+def parse_data_runs(
+    run_bytes: bytes,
+    max_clusters: int = 1 << 48,
+    max_runs: int | None = None,
+) -> list[DataRun]:
     """Decode NTFS compressed data run (run-list) byte stream.
 
     In NTFS non-resident attributes, cluster allocations are encoded as:
@@ -49,6 +54,7 @@ def parse_data_runs(run_bytes: bytes, max_clusters: int = 1 << 48) -> list[DataR
     Args:
         run_bytes: Raw bytes starting at the first run-list header.
         max_clusters: Safety ceiling for volume cluster count.
+        max_runs: Safety ceiling on run count (defaults to AppConfig.max_data_runs_per_attr).
 
     Returns:
         List of decoded DataRun objects.
@@ -59,10 +65,10 @@ def parse_data_runs(run_bytes: bytes, max_clusters: int = 1 << 48) -> list[DataR
     runs: list[DataRun] = []
     idx = 0
     curr_lcn = 0
-    max_runs = 10000
+    effective_max_runs = max_runs if max_runs is not None else AppConfig().max_data_runs_per_attr
 
     while idx < len(run_bytes):
-        if len(runs) >= max_runs:
+        if len(runs) >= effective_max_runs:
             break
 
         header = run_bytes[idx]
@@ -190,6 +196,97 @@ class NtfsFileNameAttribute:
             namespace=namespace,
             name=filename,
         )
+
+
+_FILETIME_EPOCH_DIFF = 116444736000000000
+
+
+def filetime_to_epoch(filetime: int) -> float | None:
+    """Convert a 64-bit Windows FILETIME to UTC POSIX epoch seconds safely."""
+    if filetime <= _FILETIME_EPOCH_DIFF:
+        return None
+    epoch = (filetime - _FILETIME_EPOCH_DIFF) / 10_000_000.0
+    if epoch < 0.0 or epoch > 32503680000.0:
+        return None
+    return epoch
+
+
+@dataclass(frozen=True)
+class NtfsStandardInformation:
+    """Parsed $STANDARD_INFORMATION (0x10) timestamps and DOS/NTFS attribute flags."""
+
+    creation_time: int
+    modification_time: int
+    mft_modification_time: int
+    access_time: int
+    flags: int
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "NtfsStandardInformation | None":
+        """Parse $STANDARD_INFORMATION structure from raw bytes."""
+        if len(data) < 36:
+            return None
+        c_time, m_time, mft_m_time, a_time = struct.unpack_from("<QQQQ", data, 0)
+        (flags,) = struct.unpack_from("<I", data, 32)
+        return cls(
+            creation_time=c_time,
+            modification_time=m_time,
+            mft_modification_time=mft_m_time,
+            access_time=a_time,
+            flags=flags,
+        )
+
+
+@dataclass(frozen=True)
+class AttributeListEntry:
+    """Parsed entry from an NTFS $ATTRIBUTE_LIST (0x20) attribute."""
+
+    attr_type: int
+    record_length: int
+    name: str
+    start_vcn: int
+    mft_record_index: int
+    mft_sequence_number: int
+    attr_id: int
+
+
+def parse_attribute_list(data: bytes) -> list[AttributeListEntry]:
+    """Parse entries from a raw $ATTRIBUTE_LIST (0x20) byte stream."""
+    entries: list[AttributeListEntry] = []
+    offset = 0
+    total = len(data)
+
+    while offset + 26 <= total:
+        attr_type = struct.unpack_from("<I", data, offset)[0]
+        rec_len = struct.unpack_from("<H", data, offset + 4)[0]
+        if rec_len < 26 or offset + rec_len > total:
+            break
+
+        name_len = data[offset + 6]
+        name_off = data[offset + 7]
+        start_vcn = struct.unpack_from("<Q", data, offset + 8)[0]
+        mft_ref = struct.unpack_from("<Q", data, offset + 16)[0]
+        attr_id = struct.unpack_from("<H", data, offset + 24)[0]
+
+        name = ""
+        if name_len > 0 and name_off + (name_len * 2) <= rec_len:
+            raw_name = data[offset + name_off : offset + name_off + (name_len * 2)]
+            name = raw_name.decode("utf-16le", errors="replace")
+
+        entries.append(
+            AttributeListEntry(
+                attr_type=attr_type,
+                record_length=rec_len,
+                name=name,
+                start_vcn=start_vcn,
+                mft_record_index=mft_ref & 0x0000FFFFFFFFFFFF,
+                mft_sequence_number=(mft_ref >> 48) & 0xFFFF,
+                attr_id=attr_id,
+            )
+        )
+        offset += rec_len
+
+    return entries
 
 
 def parse_attribute(

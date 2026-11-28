@@ -16,6 +16,7 @@ from recoverx.domain.session import (
     DeviceTriageResult,
 )
 from recoverx.filesystems.exfat.parser import ExFatFileSystem
+from recoverx.filesystems.ext4.parser import Ext4FileSystem
 from recoverx.filesystems.fat.parser import FatFileSystem
 from recoverx.filesystems.ntfs.parser import NtfsFileSystem
 from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
@@ -38,6 +39,7 @@ class ScanCoordinatorResult:
         elapsed_seconds: float,
         carving_executed: bool,
         imaging_recommended: bool,
+        warnings: list[str] | None = None,
     ) -> None:
         self.source_identity = source_identity
         self.triage_result = triage_result
@@ -46,6 +48,7 @@ class ScanCoordinatorResult:
         self.elapsed_seconds = elapsed_seconds
         self.carving_executed = carving_executed
         self.imaging_recommended = imaging_recommended
+        self.warnings: list[str] = list(warnings) if warnings else []
 
 
 class ScanCoordinator:
@@ -71,6 +74,7 @@ class ScanCoordinator:
         self.fat_parser = FatFileSystem()
         self.exfat_parser = ExFatFileSystem()
         self.ntfs_parser = NtfsFileSystem()
+        self.ext4_parser = Ext4FileSystem()
 
     def coordinate_scan(
         self,
@@ -80,10 +84,18 @@ class ScanCoordinator:
         scan_lost_volumes: bool = True,
         progress_callback: ScanProgressCallback | None = None,
         cancellation_token: CancellationToken | None = None,
+        workers: int = 1,
+        readahead_chunks: int = 4,
+        enable_fragment_reassembly: bool = False,
+        allow_encrypted_carving: bool = False,
+        include_active: bool = False,
+        chunk_size_bytes: int = 1024 * 1024,
+        overlap_bytes: int | None = None,
     ) -> ScanCoordinatorResult:
         """Execute the coordinated recovery scan workflow."""
         start_time = time.time()
         token = cancellation_token or CancellationToken()
+        last_bad_sectors = 0
 
         def emit_progress(
             phase: str,
@@ -91,6 +103,7 @@ class ScanCoordinator:
             total: int,
             found: int,
             curr_sec: int = 0,
+            bad_sectors: int = 0,
         ) -> None:
             if progress_callback is not None:
                 progress = ScanProgress(
@@ -99,7 +112,7 @@ class ScanCoordinator:
                     total_bytes=total,
                     elapsed_seconds=time.time() - start_time,
                     candidates_found=found,
-                    bad_sectors_found=0,
+                    bad_sectors_found=bad_sectors,
                     current_sector=curr_sec,
                 )
                 progress_callback(progress)
@@ -129,15 +142,41 @@ class ScanCoordinator:
         )
 
         # -------------------------------------------------------------
-        # Step 3: Check stability / imaging recommendation
+        # Step 3: Check stability / imaging recommendation & scan eligibility
         # -------------------------------------------------------------
+        warnings: list[str] = []
         imaging_recommended = (
             triage_result.recommend_imaging
             or triage_result.status == DeviceTriageStatus.READABLE_WITH_ERRORS
         )
         if imaging_recommended:
-            logger.warning(
+            instability_msg = (
                 "Source media instability detected. Recommending raw disk imaging prior to scan."
+            )
+            logger.warning(instability_msg)
+            warnings.append(instability_msg)
+
+        if not triage_result.can_scan and not (
+            allow_encrypted_carving and triage_result.status == DeviceTriageStatus.ENCRYPTED_VOLUME
+        ):
+            halt_msg = (
+                f"Scan halted by device triage ({triage_result.status.value}): "
+                f"{triage_result.explanation} "
+                f"Recommended action: {triage_result.recommended_action}"
+            )
+            logger.warning(halt_msg)
+            warnings.append(halt_msg)
+            elapsed = time.time() - start_time
+            emit_progress("completed", 0, device.size_bytes, 0)
+            return ScanCoordinatorResult(
+                source_identity=current_identity,
+                triage_result=triage_result,
+                partitions=[],
+                candidates=[],
+                elapsed_seconds=elapsed,
+                carving_executed=False,
+                imaging_recommended=imaging_recommended,
+                warnings=warnings,
             )
 
         # -------------------------------------------------------------
@@ -177,32 +216,18 @@ class ScanCoordinator:
                 token.check_cancelled()
                 sub = PartitionAnalyzer.create_subdevice(device, part)
                 try:
-                    # Probe FAT
-                    if self.fat_parser.detect(sub):
-                        part_candidates = self.fat_parser.recover_candidates(sub)
-                        # Re-base candidate offsets to whole device
-                        rebased = self._rebase_candidates(part_candidates, part.start_offset_bytes)
-                        metadata_candidates.extend(rebased)
-                    # Probe exFAT
-                    elif self.exfat_parser.detect(sub):
-                        part_candidates = self.exfat_parser.recover_candidates(sub)
-                        rebased = self._rebase_candidates(part_candidates, part.start_offset_bytes)
-                        metadata_candidates.extend(rebased)
-                    # Probe NTFS
-                    elif self.ntfs_parser.detect(sub):
-                        part_candidates = self.ntfs_parser.recover_candidates(sub)
-                        rebased = self._rebase_candidates(part_candidates, part.start_offset_bytes)
-                        metadata_candidates.extend(rebased)
+                    part_candidates = self._recover_device_metadata(
+                        sub, include_active=include_active
+                    )
+                    rebased = self._rebase_candidates(part_candidates, part.start_offset_bytes)
+                    metadata_candidates.extend(rebased)
                 finally:
                     sub.close()
         else:
             # Unpartitioned device / superfloppy check
-            if self.fat_parser.detect(device):
-                metadata_candidates.extend(self.fat_parser.recover_candidates(device))
-            elif self.exfat_parser.detect(device):
-                metadata_candidates.extend(self.exfat_parser.recover_candidates(device))
-            elif self.ntfs_parser.detect(device):
-                metadata_candidates.extend(self.ntfs_parser.recover_candidates(device))
+            metadata_candidates.extend(
+                self._recover_device_metadata(device, include_active=include_active)
+            )
 
         emit_progress("metadata_completed", 0, device.size_bytes, len(metadata_candidates))
         token.check_cancelled()
@@ -218,13 +243,16 @@ class ScanCoordinator:
             emit_progress("deep_carving", 0, device.size_bytes, len(metadata_candidates))
 
             def carving_progress_adapter(p: Any) -> None:
+                nonlocal last_bad_sectors
                 token.check_cancelled()
+                last_bad_sectors = p.bad_sectors_found
                 emit_progress(
                     "deep_carving",
                     p.bytes_scanned,
                     p.total_bytes,
                     len(metadata_candidates) + p.candidates_found,
                     p.current_sector,
+                    bad_sectors=p.bad_sectors_found,
                 )
 
             from recoverx.carving.scanner import CancellationToken as CarvingToken
@@ -233,7 +261,14 @@ class ScanCoordinator:
             if token.is_cancelled:
                 carving_token.cancel()
 
-            scanner = CarvingScanner(progress_callback=carving_progress_adapter)
+            scanner = CarvingScanner(
+                chunk_size_bytes=chunk_size_bytes,
+                overlap_bytes=overlap_bytes,
+                progress_callback=carving_progress_adapter,
+                workers=workers,
+                readahead_chunks=readahead_chunks,
+                enable_fragment_reassembly=enable_fragment_reassembly,
+            )
             carved_candidates = scanner.scan(device, token=carving_token)
 
         # -------------------------------------------------------------
@@ -244,6 +279,7 @@ class ScanCoordinator:
             device.size_bytes,
             device.size_bytes,
             len(metadata_candidates) + len(carved_candidates),
+            bad_sectors=last_bad_sectors,
         )
         merged_candidates = self._merge_and_deduplicate(metadata_candidates, carved_candidates)
 
@@ -251,7 +287,13 @@ class ScanCoordinator:
         # Step 8 & 9: Present findings with factual statuses
         # -------------------------------------------------------------
         elapsed = time.time() - start_time
-        emit_progress("completed", device.size_bytes, device.size_bytes, len(merged_candidates))
+        emit_progress(
+            "completed",
+            device.size_bytes,
+            device.size_bytes,
+            len(merged_candidates),
+            bad_sectors=last_bad_sectors,
+        )
 
         return ScanCoordinatorResult(
             source_identity=current_identity,
@@ -261,7 +303,17 @@ class ScanCoordinator:
             elapsed_seconds=elapsed,
             carving_executed=carving_executed,
             imaging_recommended=imaging_recommended,
+            warnings=warnings,
         )
+
+    def _recover_device_metadata(
+        self, target_device: ReadOnlyBlockDevice, include_active: bool = False
+    ) -> list[RecoveryCandidate]:
+        """Probe supported filesystems on a device/partition and recover metadata candidates."""
+        for parser in (self.fat_parser, self.exfat_parser, self.ntfs_parser, self.ext4_parser):
+            if parser.detect(target_device):
+                return parser.recover_candidates(target_device, include_active=include_active)
+        return []
 
     def _rebase_candidates(
         self, candidates: list[RecoveryCandidate], base_offset: int
@@ -292,6 +344,8 @@ class ScanCoordinator:
                     created_at=c.created_at,
                     modified_at=c.modified_at,
                     notes=c.notes,
+                    allocation_state=c.allocation_state,
+                    status_reason=c.status_reason,
                     data_extents=rebased_extents,
                     resident_mft_offset=rebased_mft_off,
                     resident_sector_size=c.resident_sector_size,
@@ -306,60 +360,73 @@ class ScanCoordinator:
     ) -> list[RecoveryCandidate]:
         """Merge metadata and carved candidates without losing filenames, paths, or timestamps.
 
-        If a carved file starts at the exact offset of a metadata candidate:
-        - The metadata candidate is preserved with all path and timestamp attributes.
-        - If the carved candidate was Preview Validated, the status is upgraded.
-        - Unmatched carved candidates are added as new entries.
+        Groups metadata entries by (source_offset, filename, size_bytes) and bucketed list per
+        source_offset so multiple distinct entries sharing an offset (e.g. 0-byte files) are never
+        silently dropped.
         """
-        # Map by source_offset -> metadata candidate
-        meta_by_offset: dict[int, RecoveryCandidate] = {
-            c.source_offset: c for c in metadata_candidates
-        }
+        meta_by_offset: dict[int, list[RecoveryCandidate]] = {}
+        seen_meta_keys: set[tuple[int, str, int]] = set()
+        for c in metadata_candidates:
+            key = (c.source_offset, c.filename, c.size_bytes)
+            if key in seen_meta_keys:
+                continue
+            seen_meta_keys.add(key)
+            meta_by_offset.setdefault(c.source_offset, []).append(c)
+
+        carved_by_offset: dict[int, RecoveryCandidate] = {}
+        for c in carved_candidates:
+            carved_by_offset.setdefault(c.source_offset, c)
+
         merged_list: list[RecoveryCandidate] = []
         consumed_carved_offsets: set[int] = set()
 
-        for offset, meta_cand in meta_by_offset.items():
-            # Check if there is a matching carved candidate at this offset
-            carved_match = next((c for c in carved_candidates if c.source_offset == offset), None)
+        for offset, meta_list in meta_by_offset.items():
+            carved_match = carved_by_offset.get(offset)
+            merge_target: RecoveryCandidate | None = None
             if carved_match is not None:
-                consumed_carved_offsets.add(offset)
-                # Keep metadata identity, but upgrade validation status if carving verified it
-                new_status = meta_cand.status
-                if carved_match.status == CandidateStatus.PREVIEW_VALIDATED:
-                    new_status = CandidateStatus.PREVIEW_VALIDATED
+                # Match non-zero metadata candidate first (or 0-byte only if carved is also 0-byte)
+                merge_target = next((m for m in meta_list if m.size_bytes > 0), None)
+                if merge_target is None and carved_match.size_bytes == 0 and meta_list:
+                    merge_target = meta_list[0]
 
-                merged_list.append(
-                    RecoveryCandidate(
-                        candidate_id=meta_cand.candidate_id,
-                        filename=meta_cand.filename,
-                        relative_path=meta_cand.relative_path,
-                        extension=meta_cand.extension or carved_match.extension,
-                        size_bytes=meta_cand.size_bytes or carved_match.size_bytes,
-                        source_offset=meta_cand.source_offset,
-                        source_method=RecoverySourceMethod.METADATA,
-                        status=new_status,
-                        sha256_hash=meta_cand.sha256_hash or carved_match.sha256_hash,
-                        created_at=meta_cand.created_at,
-                        modified_at=meta_cand.modified_at,
-                        notes=(
-                            f"{meta_cand.notes}; Carving validated: {carved_match.status.value}"
-                            if meta_cand.notes
-                            else f"Carving validated: {carved_match.status.value}"
-                        ),
-                        data_extents=meta_cand.data_extents,
-                        resident_mft_offset=meta_cand.resident_mft_offset,
-                        resident_sector_size=meta_cand.resident_sector_size,
+            for meta_cand in meta_list:
+                if carved_match is not None and meta_cand is merge_target:
+                    consumed_carved_offsets.add(offset)
+                    new_status = meta_cand.status
+                    if carved_match.status == CandidateStatus.STRUCTURE_VALIDATED:
+                        new_status = CandidateStatus.STRUCTURE_VALIDATED
+
+                    merged_list.append(
+                        RecoveryCandidate(
+                            candidate_id=meta_cand.candidate_id,
+                            filename=meta_cand.filename,
+                            relative_path=meta_cand.relative_path,
+                            extension=meta_cand.extension or carved_match.extension,
+                            size_bytes=meta_cand.size_bytes or carved_match.size_bytes,
+                            source_offset=meta_cand.source_offset,
+                            source_method=RecoverySourceMethod.BOTH,
+                            status=new_status,
+                            sha256_hash=meta_cand.sha256_hash or carved_match.sha256_hash,
+                            created_at=meta_cand.created_at,
+                            modified_at=meta_cand.modified_at,
+                            notes=(
+                                f"{meta_cand.notes}; Carving validated: {carved_match.status.value}"
+                                if meta_cand.notes
+                                else f"Carving validated: {carved_match.status.value}"
+                            ),
+                            allocation_state=meta_cand.allocation_state,
+                            status_reason=meta_cand.status_reason or carved_match.status_reason,
+                            data_extents=meta_cand.data_extents,
+                            resident_mft_offset=meta_cand.resident_mft_offset,
+                            resident_sector_size=meta_cand.resident_sector_size,
+                        )
                     )
-                )
-            else:
-                merged_list.append(meta_cand)
+                else:
+                    merged_list.append(meta_cand)
 
         # Add remaining non-duplicate carved candidates
         for c in carved_candidates:
-            if (
-                c.source_offset not in consumed_carved_offsets
-                and c.source_offset not in meta_by_offset
-            ):
+            if c.source_offset not in consumed_carved_offsets:
                 merged_list.append(c)
 
         # Return sorted by source offset

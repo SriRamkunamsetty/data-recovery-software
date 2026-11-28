@@ -11,6 +11,10 @@ from recoverx.domain.session import DatabaseCorruptionError
 from recoverx.infrastructure.persistence.schema import (
     MIGRATION_V1,
     MIGRATION_V2_STATEMENTS,
+    MIGRATION_V3_DATA_STATEMENTS,
+    MIGRATION_V3_DDL_STATEMENTS,
+    MIGRATION_V4_STATEMENTS,
+    MIGRATION_V5_STATEMENTS,
 )
 
 logger = logging.getLogger(__name__)
@@ -142,19 +146,52 @@ class DatabaseManager:
             conn.commit()
 
         if current_version < 2:
-            existing_cols = {
-                row_info[1]
-                for row_info in conn.execute("PRAGMA table_info(candidates);").fetchall()
-            }
-            for stmt in MIGRATION_V2_STATEMENTS:
-                col_name = stmt.split("ADD COLUMN ", 1)[1].split(" ", 1)[0]
-                if col_name not in existing_cols:
-                    conn.execute(stmt)
+            self._add_missing_columns(conn, "candidates", MIGRATION_V2_STATEMENTS)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (2, ?);",
                 (time.time(),),
             )
             conn.commit()
+
+        if current_version < 3:
+            self._add_missing_columns(conn, "candidates", MIGRATION_V3_DDL_STATEMENTS)
+            for data_stmt in MIGRATION_V3_DATA_STATEMENTS:
+                conn.execute(data_stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (3, ?);",
+                (time.time(),),
+            )
+            conn.commit()
+
+        if current_version < 4:
+            self._add_missing_columns(conn, "partitions", MIGRATION_V4_STATEMENTS)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (4, ?);",
+                (time.time(),),
+            )
+            conn.commit()
+
+        if current_version < 5:
+            self._add_missing_columns(conn, "candidates", MIGRATION_V5_STATEMENTS)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (5, ?);",
+                (time.time(),),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _add_missing_columns(
+        conn: sqlite3.Connection,
+        table_name: str,
+        statements: tuple[str, ...],
+    ) -> None:
+        existing_cols = {
+            row_info[1] for row_info in conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+        }
+        for stmt in statements:
+            col_name = stmt.split("ADD COLUMN ", 1)[1].split(" ", 1)[0]
+            if col_name not in existing_cols:
+                conn.execute(stmt)
 
     @property
     def connection(self) -> sqlite3.Connection:

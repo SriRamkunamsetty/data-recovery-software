@@ -3,11 +3,13 @@
 import json
 from pathlib import Path
 
+from recoverx.carving.registry import SignatureRegistry
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.domain.device import DeviceIdentity
 from recoverx.domain.enums import CandidateStatus, DeviceTriageStatus, RecoverySourceMethod
 from recoverx.domain.partition import PartitionInfo
 from recoverx.domain.recovery import RecoveryResult
+from recoverx.domain.scan import BadSectorRange
 from recoverx.domain.session import DeviceTriageResult
 from recoverx.services.report_service import ForensicReportData, ReportService
 
@@ -115,3 +117,79 @@ def test_report_service_export_json_and_html(tmp_path: Path) -> None:
     assert "REPORT.PDF" in html_text
     assert "Preview validated" in html_text
     assert "Forensic Integrity Assurance" in html_text
+
+
+def test_report_service_dynamic_formats_absent_hash_bad_sectors_and_post_hash(
+    tmp_path: Path,
+) -> None:
+    """Report renders '-', dynamic formats, status_reason/notes, bad sectors, and post hash."""
+    identity = DeviceIdentity(
+        vendor="Test",
+        product="USB",
+        serial="SN1",
+        capacity_bytes=1024 * 1024,
+        logical_sector_size=512,
+        physical_sector_size=512,
+        disk_identifier="0x1234",
+        sector0_hash="a" * 64,
+    )
+    triage = DeviceTriageResult(
+        status=DeviceTriageStatus.READABLE_WITH_ERRORS,
+        explanation="Bad sectors encountered",
+        recommended_action="Image first",
+        can_scan=True,
+        recommend_imaging=True,
+    )
+    cand_no_hash = RecoveryCandidate(
+        candidate_id="c_nohash",
+        filename="PARTIAL.JPG",
+        relative_path="PARTIAL.JPG",
+        extension="jpg",
+        size_bytes=512,
+        source_offset=4096,
+        source_method=RecoverySourceMethod.CARVING,
+        status=CandidateStatus.TRUNCATED,
+        sha256_hash=None,
+        status_reason="Unexpected EOF marker",
+        notes="Truncated at bad sector",
+    )
+    bad_range = BadSectorRange(
+        start_sector=10, sector_count=2, status="bad", error_message="CRC error"
+    )
+    report_data = ForensicReportData(
+        report_id="rep_002",
+        session_id="sess_002",
+        generated_at=1700000100.0,
+        source_identity=identity,
+        triage_result=triage,
+        partitions=[],
+        candidates=[cand_no_hash],
+        recovery_results=[],
+        scan_duration_seconds=3.2,
+        carving_executed=True,
+        post_scan_sector0_hash="b" * 64,
+        bad_sectors_count=2,
+        bad_sector_ranges=[bad_range],
+    )
+
+    service = ReportService()
+    json_path = service.export_json(report_data, tmp_path / "r2.json")
+    html_path = service.export_html(report_data, tmp_path / "r2.html")
+
+    loaded = json.loads(json_path.read_text(encoding="utf-8"))
+    assert loaded["source_device"]["post_scan_sector0_sha256"] == "b" * 64
+    assert loaded["scan_summary"]["bad_sectors_count"] == 2
+    assert loaded["scan_summary"]["bad_sector_ranges"][0]["start_sector"] == 10
+    assert loaded["candidates"][0]["status_reason"] == "Unexpected EOF marker"
+
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "<td><code>-</code></td>" in html_text
+    assert "-..." not in html_text
+    assert "Unexpected EOF marker" in html_text
+    assert "Truncated at bad sector" in html_text
+    assert "CRC error" in html_text
+    assert "b" * 64 in html_text
+    for fmt in dict.fromkeys(
+        sig.format_name for sig in SignatureRegistry.default_registry().signatures
+    ):
+        assert fmt in html_text

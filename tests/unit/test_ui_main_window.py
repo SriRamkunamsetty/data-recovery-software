@@ -42,14 +42,22 @@ def test_main_window_init_and_navigation(window: MainWindow) -> None:
     assert window.accessibleName() == "RecoverX Main Window"
     assert window.stack.currentIndex() == 0  # Dashboard
 
-    # Navigate to Settings (page index 6)
+    # Navigate to Disk Imaging (page index 6) and Settings (page index 7)
     window._navigate_to(6)
     assert window.stack.currentIndex() == 6
+    assert window.stack.currentWidget() is window.imaging_page
     assert window.sidebar.currentRow() == 6
 
-    # Navigate back to Dashboard (page index 0)
+    window._navigate_to(7)
+    assert window.stack.currentIndex() == 7
+    assert window.stack.currentWidget() is window.settings_page
+    assert window.sidebar.currentRow() == 7
+
+    # Dashboard Disk Imaging action button navigates to DiskImagingPage
     window._navigate_to(0)
     assert window.stack.currentIndex() == 0
+    window.dashboard_page.image_btn.click()
+    assert window.stack.currentWidget() is window.imaging_page
 
 
 def test_main_window_demo_mode_toggle(window: MainWindow) -> None:
@@ -146,5 +154,47 @@ def test_main_window_recover_workflow(
         window.active_recovery_worker.wait(5000)
         qapp.processEvents()
 
+    for _ in range(30):
+        qapp.processEvents()
+        if (
+            window.report_page.current_report_data is not None
+            and window.report_page.current_report_data.post_scan_sector0_hash
+        ):
+            break
+
     assert window.active_recovery_worker is None
     assert window.stack.currentIndex() == 5
+    report_data = window.report_page.current_report_data
+    assert report_data is not None
+    assert len(report_data.recovery_results) == 1
+    assert report_data.recovery_results[0].candidate_id == cand_id
+    assert report_data.post_scan_sector0_hash != ""
+    assert report_data.bad_sectors_count == 0
+
+
+def test_main_window_forwards_workers_and_fragment_reassembly(
+    window: MainWindow, tmp_path: Path, qapp: QApplication
+) -> None:
+    """Test ScanConfigurationPage workers & fragment toggle reach SessionService.run_scan."""
+    from unittest.mock import patch
+
+    img_path = tmp_path / "test_workers_fwd.raw"
+    create_demo_fat16_image(img_path)
+    window.device_page.load_image(str(img_path))
+    window.device_page.confirm_btn.click()
+
+    idx_4 = window.scan_config_page.workers_combo.findData(4)
+    window.scan_config_page.workers_combo.setCurrentIndex(idx_4)
+    window.scan_config_page.fragment_reassembly_cb.setChecked(True)
+    window.scan_config_page.carving_cb.setChecked(True)
+
+    with patch.object(
+        window.session_service, "run_scan", wraps=window.session_service.run_scan
+    ) as spy_run:
+        window.scan_config_page.start_scan_btn.click()
+        if window.active_scan_worker is not None:
+            window.active_scan_worker.wait(5000)
+            qapp.processEvents()
+        assert spy_run.call_count == 1
+        assert spy_run.call_args.kwargs["workers"] == 4
+        assert spy_run.call_args.kwargs["enable_fragment_reassembly"] is True

@@ -76,6 +76,25 @@ class NtfsBitmap:
         bit_mask = 1 << (cluster_lcn & 7)
         return bool(self.bitmap_bytes[byte_idx] & bit_mask)
 
+    def count_free_clusters(self) -> int:
+        """Count free clusters in the loaded $Bitmap."""
+        total = self.total_clusters
+        if total <= 0 or not self.bitmap_bytes:
+            return 0
+
+        full_bytes = total // 8
+        rem_bits = total % 8
+        avail_full = min(full_bytes, len(self.bitmap_bytes))
+        allocated = int.from_bytes(self.bitmap_bytes[:avail_full], "little").bit_count()
+
+        if rem_bits > 0 and avail_full < len(self.bitmap_bytes) and avail_full == full_bytes:
+            mask = (1 << rem_bits) - 1
+            allocated += (self.bitmap_bytes[avail_full] & mask).bit_count()
+
+        readable_bits = min(total, len(self.bitmap_bytes) * 8)
+        allocated += total - readable_bits
+        return max(0, min(total, total - allocated))
+
     def check_runs_unallocated(self, runs: list[DataRun]) -> tuple[bool, int]:
         """Verify whether all clusters in the specified runs are unallocated.
 

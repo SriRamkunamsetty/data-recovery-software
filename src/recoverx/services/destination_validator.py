@@ -1,7 +1,9 @@
 """Path sanitization, Windows reserved name handling, and destination validation."""
 
+import ctypes
 import os
 import re
+import shutil
 from pathlib import Path
 
 from recoverx.config import CollisionPolicy
@@ -214,3 +216,78 @@ def validate_destination_directory(
         raise PermissionError(f"Destination directory '{dest_path}' is not writable: {e}") from e
 
     return dest_path
+
+
+_FS_MAX_FILE_BYTES: dict[str, int] = {
+    "FAT32": (4 * 1024**3) - 1,
+    "FAT": (2 * 1024**3) - 1,
+    "FAT16": (2 * 1024**3) - 1,
+    "FAT12": (2 * 1024**3) - 1,
+}
+
+
+def get_destination_fs_info(path: Path) -> tuple[str | None, int | None]:
+    """Return (filesystem_name, single_file_max_bytes) for a destination path when determinable."""
+    if os.name != "nt":
+        return None, None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None, None
+
+    probe = path.resolve()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    drive, _ = os.path.splitdrive(str(probe))
+    if not drive:
+        return None, None
+    root_path = f"{drive}\\" if not drive.endswith("\\") else drive
+
+    fs_buf = ctypes.create_unicode_buffer(64)
+    max_comp = ctypes.c_uint32(0)
+    fs_flags = ctypes.c_uint32(0)
+    ok = windll.kernel32.GetVolumeInformationW(
+        ctypes.c_wchar_p(root_path),
+        None,
+        0,
+        None,
+        ctypes.byref(max_comp),
+        ctypes.byref(fs_flags),
+        fs_buf,
+        ctypes.c_uint32(len(fs_buf)),
+    )
+    if not ok:
+        return None, None
+    fs_name = fs_buf.value.strip().upper()
+    return fs_name or None, _FS_MAX_FILE_BYTES.get(fs_name)
+
+
+def check_destination_capacity(
+    dest_dir: Path,
+    required_bytes: int,
+    max_single_file_bytes: int = 0,
+) -> tuple[bool, str | None]:
+    """Verify destination free space and filesystem max-file-size limits."""
+    probe = dest_dir.resolve()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if probe.exists():
+        try:
+            free_bytes = shutil.disk_usage(str(probe)).free
+        except OSError:
+            free_bytes = 0
+        if required_bytes > 0 and free_bytes < required_bytes:
+            return (
+                False,
+                f"Insufficient destination free space in '{dest_dir}': "
+                f"need {required_bytes} B, only {free_bytes} B available.",
+            )
+
+    fs_name, max_file_limit = get_destination_fs_info(probe)
+    if max_file_limit is not None and max_single_file_bytes > max_file_limit:
+        return (
+            False,
+            f"Destination filesystem '{fs_name}' caps single files at {max_file_limit} B, "
+            f"cannot store file of {max_single_file_bytes} B.",
+        )
+
+    return True, None

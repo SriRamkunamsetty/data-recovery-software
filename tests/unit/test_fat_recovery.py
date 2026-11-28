@@ -4,7 +4,12 @@ import hashlib
 import struct
 from pathlib import Path
 
-from recoverx.domain.enums import CandidateStatus, FileSystemType, RecoverySourceMethod
+from recoverx.domain.enums import (
+    AllocationState,
+    CandidateStatus,
+    FileSystemType,
+    RecoverySourceMethod,
+)
 from recoverx.filesystems.fat.parser import FatFileSystem
 from recoverx.infrastructure.storage.image import DiskImageReader
 from tests.fixtures.fat_builder import SyntheticFatBuilder
@@ -55,7 +60,7 @@ def test_fat32_deleted_files_recovery(tmp_path: Path) -> None:
         assert "PHOTO.JPG" in cand_by_name or "_HOTO.JPG" in cand_by_name
         photo_cand = cand_by_name.get("PHOTO.JPG") or cand_by_name["_HOTO.JPG"]
         assert photo_cand.source_method == RecoverySourceMethod.METADATA
-        assert photo_cand.status == CandidateStatus.PREVIEW_VALIDATED
+        assert photo_cand.status == CandidateStatus.STRUCTURE_VALIDATED
         assert photo_cand.size_bytes == len(jpeg_bytes)
         assert photo_cand.sha256_hash == hashlib.sha256(jpeg_bytes).hexdigest()
 
@@ -63,14 +68,15 @@ def test_fat32_deleted_files_recovery(tmp_path: Path) -> None:
         assert "Vacation_Photo_2026.png" in cand_by_name
         png_cand = cand_by_name["Vacation_Photo_2026.png"]
         assert png_cand.source_method == RecoverySourceMethod.METADATA
-        assert png_cand.status == CandidateStatus.PREVIEW_VALIDATED
+        assert png_cand.status == CandidateStatus.STRUCTURE_VALIDATED
         assert png_cand.size_bytes == len(png_bytes)
         assert png_cand.sha256_hash == hashlib.sha256(png_bytes).hexdigest()
 
         # 3. Check OVERWRIT.DAT (overwritten clusters detected!)
         over_cand = cand_by_name.get("OVERWRIT.DAT") or cand_by_name.get("_VERWRIT.DAT")
         assert over_cand is not None
-        assert over_cand.status == CandidateStatus.OVERWRITTEN
+        assert over_cand.status == CandidateStatus.UNVERIFIED
+        assert over_cand.allocation_state == AllocationState.OVERWRITTEN
         assert (
             over_cand.sha256_hash is None
         )  # Never claim hash or recovered payload for overwritten clusters!
@@ -90,7 +96,7 @@ def test_fat16_deleted_files_recovery(tmp_path: Path) -> None:
         assert len(candidates) == 1
         cand = candidates[0]
         assert cand.size_bytes == len(pdf_bytes)
-        assert cand.status == CandidateStatus.PREVIEW_VALIDATED
+        assert cand.status == CandidateStatus.STRUCTURE_VALIDATED
 
 
 def test_fat12_deleted_files_recovery(tmp_path: Path) -> None:

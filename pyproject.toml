@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "recoverx"
-version = "0.1.0"
+version = "1.0.0"
 description = "Forensic-grade, non-destructive data recovery software for removable media and disk images"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -93,3 +93,6 @@ minversion = "8.0"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 qt_api = "pyside6"
+markers = [
+    "windows_only: marks tests requiring Windows platform APIs or Windows path semantics",
+]

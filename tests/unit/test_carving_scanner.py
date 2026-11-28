@@ -59,16 +59,16 @@ def test_scanner_discovers_known_files_with_correct_statuses(
 
         # Extensions and statuses
         assert by_offset[2048].extension == "jpg"
-        assert by_offset[2048].status == CandidateStatus.PREVIEW_VALIDATED
+        assert by_offset[2048].status == CandidateStatus.STRUCTURE_VALIDATED
 
         assert by_offset[32768].extension == "png"
-        assert by_offset[32768].status == CandidateStatus.PREVIEW_VALIDATED
+        assert by_offset[32768].status == CandidateStatus.STRUCTURE_VALIDATED
 
         assert by_offset[65536].extension == "pdf"
-        assert by_offset[65536].status == CandidateStatus.PREVIEW_VALIDATED
+        assert by_offset[65536].status == CandidateStatus.STRUCTURE_VALIDATED
 
         assert by_offset[131072].extension == "docx"
-        assert by_offset[131072].status == CandidateStatus.PREVIEW_VALIDATED
+        assert by_offset[131072].status == CandidateStatus.STRUCTURE_VALIDATED
 
 
 def test_scanner_finds_file_across_chunk_boundary(tmp_path: Path) -> None:
@@ -88,7 +88,7 @@ def test_scanner_finds_file_across_chunk_boundary(tmp_path: Path) -> None:
         assert len(candidates) == 1
         assert candidates[0].source_offset == header_offset
         assert candidates[0].extension == "png"
-        assert candidates[0].status == CandidateStatus.PREVIEW_VALIDATED
+        assert candidates[0].status == CandidateStatus.STRUCTURE_VALIDATED
 
 
 def test_scanner_deduplicates_exif_thumbnails(tmp_path: Path) -> None:

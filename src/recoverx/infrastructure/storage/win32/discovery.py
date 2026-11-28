@@ -3,15 +3,17 @@
 import ctypes
 import logging
 import sys
-from ctypes import wintypes
 from dataclasses import dataclass, field
 
 from recoverx.domain.device import DeviceIdentity, StorageDevice
 from recoverx.domain.enums import DeviceTriageStatus
+from recoverx.infrastructure.storage.base import DeviceAccessDeniedError
 from recoverx.infrastructure.storage.win32.api import (
     win32_close_handle,
     win32_create_file,
     win32_device_io_control,
+    win32_get_volume_disk_extents,
+    win32_get_volume_information,
 )
 from recoverx.infrastructure.storage.win32.constants import (
     BUS_TYPE_NAMES,
@@ -25,16 +27,56 @@ from recoverx.infrastructure.storage.win32.constants import (
     IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
     IOCTL_DISK_GET_LENGTH_INFO,
     IOCTL_STORAGE_QUERY_PROPERTY,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
     OPEN_EXISTING,
     STORAGE_DEVICE_DESCRIPTOR,
     STORAGE_PROPERTY_QUERY,
-    VOLUME_DISK_EXTENTS,
     PropertyStandardQuery,
     StorageDeviceProperty,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def query_storage_device_descriptor(handle: int) -> tuple[str, str, str, str, bool | None]:
+    """Query STORAGE_DEVICE_DESCRIPTOR for vendor, product, serial, bus type, removable.
+
+    Rule 13 of CLAUDE.md: Return 'Unknown' / None when unreadable; never fabricate defaults.
+    """
+    query = STORAGE_PROPERTY_QUERY()
+    query.PropertyId = StorageDeviceProperty
+    query.QueryType = PropertyStandardQuery
+
+    buf_size = 1024
+    out_buf = (ctypes.c_ubyte * buf_size)()
+
+    try:
+        win32_device_io_control(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            in_buffer=query,
+            out_buffer=out_buf,
+        )
+
+        desc = STORAGE_DEVICE_DESCRIPTOR.from_buffer(out_buf)
+        removable: bool | None = bool(desc.RemovableMedia)
+        bus_type_code = int(desc.BusType)
+        bus_name = BUS_TYPE_NAMES.get(bus_type_code, "Unknown")
+        raw_bytes = bytes(out_buf)
+
+        def get_string_at(offset: int) -> str:
+            if 0 < offset < len(raw_bytes):
+                null_idx = raw_bytes.find(b"\x00", offset)
+                if null_idx != -1:
+                    return raw_bytes[offset:null_idx].decode("ascii", errors="replace").strip()
+            return ""
+
+        vendor = get_string_at(int(desc.VendorIdOffset)) or "Unknown"
+        product = get_string_at(int(desc.ProductIdOffset)) or "Unknown"
+        serial = get_string_at(int(desc.SerialNumberOffset))
+        return vendor, product, serial, bus_name, removable
+    except Exception as exc:
+        logger.debug("STORAGE_DEVICE_DESCRIPTOR query failed: %s", exc)
+        return "Unknown", "Unknown", "", "Unknown", None
 
 
 @dataclass(frozen=True)
@@ -49,7 +91,7 @@ class DiscoveredWindowsDevice:
     bus_type: str
     capacity_bytes: int
     sector_size: int
-    is_removable: bool
+    is_removable: bool | None
     drive_letters: list[str] = field(default_factory=list)
     filesystem_types: list[str] = field(default_factory=list)
     can_open_direct: bool = True
@@ -61,7 +103,7 @@ class DiscoveredWindowsDevice:
             f"{self.vendor} {self.product}".strip() or f"Physical Drive {self.physical_disk_number}"
         )
         ident = DeviceIdentity(
-            vendor=self.vendor,
+            vendor=self.vendor or "Unknown",
             product=self.product or friendly_name,
             serial=self.serial,
             capacity_bytes=self.capacity_bytes,
@@ -72,12 +114,12 @@ class DiscoveredWindowsDevice:
         )
         return StorageDevice(
             identity=ident,
-            bus_type=self.bus_type,
+            bus_type=self.bus_type or "Unknown",
             physical_disk_number=self.physical_disk_number,
             drive_letters=tuple(self.drive_letters),
             is_removable=self.is_removable,
             is_read_only=True,
-            triage_status=DeviceTriageStatus.SUPPORTED_FILESYSTEM,
+            triage_status=DeviceTriageStatus.UNKNOWN,
             source_path=self.device_path,
         )
 
@@ -129,8 +171,7 @@ class WindowsDeviceEnumerator:
             requires_elevation = False
             can_open_direct = True
         except Exception as exc:
-            err_str = str(exc)
-            if "Access denied" in err_str:
+            if isinstance(exc, DeviceAccessDeniedError):
                 # Device exists but current process is unelevated
                 requires_elevation = True
                 can_open_direct = False
@@ -139,13 +180,13 @@ class WindowsDeviceEnumerator:
                 return DiscoveredWindowsDevice(
                     physical_disk_number=disk_num,
                     device_path=device_path,
-                    vendor="Access Denied",
+                    vendor="Unknown",
                     product=f"PhysicalDrive{disk_num} (Elevation Required)",
                     serial="",
                     bus_type="Unknown",
                     capacity_bytes=0,
                     sector_size=512,
-                    is_removable=True,
+                    is_removable=None,
                     drive_letters=drive_letters,
                     filesystem_types=fs_types,
                     can_open_direct=False,
@@ -201,48 +242,9 @@ class WindowsDeviceEnumerator:
             if handle != INVALID_HANDLE_VALUE:
                 win32_close_handle(handle)
 
-    def _query_device_descriptor(self, handle: int) -> tuple[str, str, str, str, bool]:
+    def _query_device_descriptor(self, handle: int) -> tuple[str, str, str, str, bool | None]:
         """Query STORAGE_DEVICE_DESCRIPTOR to extract bus type and device strings."""
-        query = STORAGE_PROPERTY_QUERY()
-        query.PropertyId = StorageDeviceProperty
-        query.QueryType = PropertyStandardQuery
-
-        # Buffer for descriptor (1024 bytes accommodates trailing strings)
-        buf_size = 1024
-        out_buf = (ctypes.c_ubyte * buf_size)()
-
-        try:
-            win32_device_io_control(
-                handle,
-                IOCTL_STORAGE_QUERY_PROPERTY,
-                in_buffer=query,
-                out_buffer=out_buf,
-            )
-
-            desc = STORAGE_DEVICE_DESCRIPTOR.from_buffer(out_buf)
-            removable = bool(desc.RemovableMedia)
-            bus_type_code = int(desc.BusType)
-            bus_name = BUS_TYPE_NAMES.get(bus_type_code, "Unknown")
-
-            # Extract null-terminated ASCII strings at designated offsets
-            raw_bytes = bytes(out_buf)
-
-            def get_string_at(offset: int) -> str:
-                if 0 < offset < len(raw_bytes):
-                    null_idx = raw_bytes.find(b"\x00", offset)
-                    if null_idx != -1:
-                        return raw_bytes[offset:null_idx].decode("ascii", errors="replace").strip()
-                return ""
-
-            vendor = get_string_at(int(desc.VendorIdOffset))
-            product = get_string_at(int(desc.ProductIdOffset))
-            serial = get_string_at(int(desc.SerialNumberOffset))
-
-            return vendor, product, serial, bus_name, removable
-
-        except Exception as exc:
-            logger.debug("STORAGE_DEVICE_DESCRIPTOR query failed: %s", exc)
-            return "Windows", "Generic Disk", "", "Direct", False
+        return query_storage_device_descriptor(handle)
 
     def _map_volumes_to_disks(self) -> dict[int, list[tuple[str, str]]]:
         """Query all drive letters and determine their backing physical disk number."""
@@ -263,18 +265,12 @@ class WindowsDeviceEnumerator:
                     creation_disposition=OPEN_EXISTING,
                     flags_and_attributes=FILE_ATTRIBUTE_NORMAL,
                 )
-                extents = VOLUME_DISK_EXTENTS()
-                win32_device_io_control(
-                    handle,
-                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                    out_buffer=extents,
-                )
+                disk_numbers = win32_get_volume_disk_extents(handle)
 
                 # Get filesystem name
                 fs_name = self._get_volume_filesystem(f"{letter}:\\")
 
-                for i in range(extents.NumberOfDiskExtents):
-                    p_num = int(extents.Extents[i].DiskNumber)
+                for p_num in disk_numbers:
                     disk_map.setdefault(p_num, []).append((f"{letter}:", fs_name))
 
             except Exception:
@@ -286,22 +282,9 @@ class WindowsDeviceEnumerator:
         return disk_map
 
     def _get_volume_filesystem(self, root_path: str) -> str:
-        """Call GetVolumeInformationW to retrieve filesystem type."""
+        """Call configured GetVolumeInformationW to retrieve filesystem type."""
         try:
-            kernel32 = ctypes.windll.kernel32
-            fs_buf = ctypes.create_unicode_buffer(260)
-            success = kernel32.GetVolumeInformationW(
-                wintypes.LPCWSTR(root_path),
-                None,
-                0,
-                None,
-                None,
-                None,
-                fs_buf,
-                len(fs_buf),
-            )
-            if success:
-                return fs_buf.value
+            _, fs_name = win32_get_volume_information(root_path)
+            return fs_name
         except Exception:
-            pass
-        return ""
+            return ""

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QVBoxLayout, QWidget
 
 from recoverx.carving.registry import SignatureRegistry
 from recoverx.presentation.pages.base import Page
@@ -24,11 +25,29 @@ from recoverx.presentation.widgets.toggle_switch import ToggleSwitch
 
 logger = logging.getLogger(__name__)
 
+_WORKER_CHOICES: tuple[tuple[str, int], ...] = (
+    ("1 worker (sequential)", 1),
+    ("2 workers", 2),
+    ("4 workers", 4),
+    ("8 workers", 8),
+)
+
+
+@dataclass(frozen=True)
+class ScanConfiguration:
+    """User-selected scan parameters from ScanConfigurationPage."""
+
+    enable_carving: bool = False
+    scan_lost_volumes: bool = True
+    workers: int = 1
+    enable_fragment_reassembly: bool = False
+
 
 class ScanConfigurationPage(Page):
     """Pick a scan mode and review advanced options."""
 
     scan_requested = Signal(bool, bool)  # enable_carving, scan_lost_volumes
+    scan_configured = Signal(object)  # ScanConfiguration
     back_requested = Signal()
 
     def __init__(self, parent: Any = None) -> None:
@@ -108,9 +127,8 @@ class ScanConfigurationPage(Page):
         self.carving_warning = Banner("warn", "alert")
         self.carving_warning.set_content(
             "Deep scan reads the whole device",
-            "If this drive is failing or making noise, create an image first (recoverx "
-            "image) and scan the "
-            "image instead. Repeated full reads can make a degrading drive worse.",
+            "If this drive is failing or making noise, create an image first using Disk imaging "
+            "and scan the image instead. Repeated full reads can make a degrading drive worse.",
             "warn",
             "alert",
         )
@@ -160,6 +178,44 @@ class ScanConfigurationPage(Page):
                 self.carving_cb,
                 "Enable deep signature carving",
                 "Turned on automatically by Deep scan. Needs a full pass over the device.",
+            )
+        )
+
+        workers_row = QHBoxLayout()
+        workers_row.setSpacing(16)
+        wcol = QVBoxLayout()
+        wcol.setSpacing(2)
+        wcol.addWidget(make_label("Parallel carving workers", "h3"))
+        wcol.addWidget(
+            make_label(
+                "Worker threads for signature validation during Deep scan (default 1 sequential; "
+                "increase to 2, 4, or 8 for fast SSDs or disk images).",
+                "caption",
+                wrap=True,
+            )
+        )
+        workers_row.addLayout(wcol, 1)
+        self.workers_combo = QComboBox()
+        self.workers_combo.setAccessibleName("Parallel carving workers selector")
+        for label, count in _WORKER_CHOICES:
+            self.workers_combo.addItem(label, count)
+        self.workers_combo.setCurrentIndex(0)
+        workers_row.addWidget(self.workers_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+        acard.body.addLayout(workers_row)
+
+        self.fragment_reassembly_cb = QCheckBox("Experimental bi-fragment gap carving (JPEG & MP4)")
+        self.fragment_reassembly_cb.setAccessibleName(
+            "Experimental bi-fragment gap carving checkbox"
+        )
+        self.fragment_reassembly_cb.setChecked(False)
+        acard.body.addWidget(self.fragment_reassembly_cb)
+        acard.body.addWidget(
+            make_label(
+                "Attempts two-fragment reassembly across small unallocated gaps for JPEG and MP4 "
+                "files during Deep scan. Results are marked Reassembled and must still pass "
+                "structural validation.",
+                "caption",
+                wrap=True,
             )
         )
         self.content_layout.addWidget(acard)
@@ -244,5 +300,17 @@ class ScanConfigurationPage(Page):
         self.subtitle.setText(f"Choose how deeply RecoverX should look at {summary_text}.")
         self.start_scan_btn.setEnabled(True)
 
+    def current_configuration(self) -> ScanConfiguration:
+        """Return the current ScanConfiguration from UI controls."""
+        workers = int(self.workers_combo.currentData() or 1)
+        return ScanConfiguration(
+            enable_carving=self.carving_cb.isChecked(),
+            scan_lost_volumes=self.lost_vol_cb.isChecked(),
+            workers=workers,
+            enable_fragment_reassembly=self.fragment_reassembly_cb.isChecked(),
+        )
+
     def _on_start_scan_clicked(self) -> None:
-        self.scan_requested.emit(self.carving_cb.isChecked(), self.lost_vol_cb.isChecked())
+        cfg = self.current_configuration()
+        self.scan_requested.emit(cfg.enable_carving, cfg.scan_lost_volumes)
+        self.scan_configured.emit(cfg)

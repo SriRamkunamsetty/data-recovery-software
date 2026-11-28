@@ -20,6 +20,7 @@ from recoverx.infrastructure.storage.win32.api import (
     win32_close_handle,
     win32_create_file,
     win32_device_io_control,
+    win32_get_volume_disk_extents,
     win32_read_file,
     win32_seek,
 )
@@ -27,12 +28,14 @@ from recoverx.infrastructure.storage.win32.constants import (
     ERROR_ACCESS_DENIED,
     ERROR_DEVICE_NOT_CONNECTED,
     ERROR_INVALID_HANDLE,
+    ERROR_MORE_DATA,
     ERROR_NOT_READY,
     ERROR_OPERATION_ABORTED,
     ERROR_SHARING_VIOLATION,
     FILE_ATTRIBUTE_NORMAL,
     GENERIC_READ,
     GENERIC_WRITE,
+    INVALID_HANDLE_VALUE,
     OPEN_EXISTING,
 )
 
@@ -93,6 +96,7 @@ def test_win32_create_file_success() -> None:
         mock_kernel32.CreateFileW.assert_called_once()
 
 
+@pytest.mark.windows_only
 def test_win32_create_file_failure() -> None:
     """Test win32_create_file translates error code on failure (-1)."""
     mock_kernel32 = MagicMock()
@@ -194,3 +198,79 @@ def test_win32_cancel_io() -> None:
     with patch.object(api, "_IS_WINDOWS", True), patch.object(api, "_kernel32", mock_kernel32):
         assert win32_cancel_io(42) is True
         mock_kernel32.CancelIoEx.assert_called_once()
+
+
+@pytest.mark.parametrize("bad_handle", [-1, 0, None, 0xFFFFFFFFFFFFFFFF, INVALID_HANDLE_VALUE])
+def test_win32_create_file_rejects_64bit_invalid_handles(bad_handle: Any) -> None:
+    """64-bit INVALID_HANDLE_VALUE (0xFFFFFFFFFFFFFFFF), 0, None, and -1 all raise mapped error."""
+    mock_kernel32 = MagicMock()
+    mock_kernel32.CreateFileW.return_value = bad_handle
+
+    with (
+        patch.object(api, "_IS_WINDOWS", True),
+        patch.object(api, "_kernel32", mock_kernel32),
+        patch("ctypes.get_last_error", return_value=ERROR_ACCESS_DENIED),
+        pytest.raises(DeviceAccessDeniedError),
+    ):
+        win32_create_file(
+            path=r"\\.\PhysicalDrive1",
+            desired_access=GENERIC_READ,
+            share_mode=1,
+            creation_disposition=OPEN_EXISTING,
+            flags_and_attributes=FILE_ATTRIBUTE_NORMAL,
+        )
+
+
+def test_win32_close_handle_ignores_invalid_handles() -> None:
+    """win32_close_handle never calls CloseHandle on 0, -1, or 64-bit INVALID_HANDLE_VALUE."""
+    mock_kernel32 = MagicMock()
+    with patch.object(api, "_IS_WINDOWS", True), patch.object(api, "_kernel32", mock_kernel32):
+        for bad in (0, -1, INVALID_HANDLE_VALUE):
+            win32_close_handle(bad)
+        mock_kernel32.CloseHandle.assert_not_called()
+
+
+def test_win32_get_volume_disk_extents_expands_on_more_data() -> None:
+    """win32_get_volume_disk_extents retries with larger buffer when ERROR_MORE_DATA occurs."""
+    calls: list[int] = []
+
+    def fake_ioctl(
+        handle: int,
+        code: int,
+        in_buffer: Any = None,
+        out_buffer: Any = None,
+    ) -> int:
+        calls.append(len(out_buffer.Extents))
+        if len(calls) == 1:
+            out_buffer.NumberOfDiskExtents = 10
+            raise map_win32_error(ERROR_MORE_DATA, "extents")
+        out_buffer.NumberOfDiskExtents = 10
+        for i in range(10):
+            out_buffer.Extents[i].DiskNumber = i + 1
+        return 256
+
+    with patch.object(api, "win32_device_io_control", side_effect=fake_ioctl):
+        disks = win32_get_volume_disk_extents(42)
+
+    assert calls == [8, 10]
+    assert disks == tuple(range(1, 11))
+
+
+@pytest.mark.windows_only
+def test_kernel32_lazy_functions_have_argtypes_and_restype() -> None:
+    """All Win32 kernel32 functions used have explicit argtypes and restype on Windows."""
+    if not api._IS_WINDOWS or api._kernel32 is None:
+        pytest.skip("Windows-only test")
+    for fn_name in (
+        "GetVolumeInformationW",
+        "GetWindowsDirectoryW",
+        "GetSystemDirectoryW",
+        "WaitForSingleObject",
+        "TerminateProcess",
+        "GetNamedPipeClientProcessId",
+        "OpenProcess",
+        "LocalFree",
+    ):
+        fn = getattr(api._kernel32, fn_name)
+        assert fn.argtypes is not None and len(fn.argtypes) > 0
+        assert fn.restype is not None

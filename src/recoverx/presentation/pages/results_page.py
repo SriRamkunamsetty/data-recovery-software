@@ -171,9 +171,9 @@ class RecoveryResultsPage(Page):
         tools.addStretch(1)
         tc.body.addLayout(tools)
         self.table_stack = QStackedWidget()
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["", "NAME", "PATH / ORIGIN", "SIZE", "TYPE", "STATUS", "METHOD"]
+            ["", "NAME", "PATH / ORIGIN", "SIZE", "TYPE", "STATUS", "METHOD", "ALLOCATION"]
         )
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(44)
@@ -190,7 +190,7 @@ class RecoveryResultsPage(Page):
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((0, 44), (3, 90), (4, 70), (5, 176), (6, 96)):
+        for col, width in ((0, 44), (3, 90), (4, 70), (5, 176), (6, 96), (7, 180)):
             self.table.setColumnWidth(col, width)
         hh.setHighlightSections(False)
         self.table.itemChanged.connect(self._on_table_item_changed)
@@ -314,6 +314,7 @@ class RecoveryResultsPage(Page):
             st.setData(_TONE_ROLE, status_tone(c.status))
             self.table.setItem(row, 5, st)
             self.table.setItem(row, 6, QTableWidgetItem(c.source_method.value))
+            self.table.setItem(row, 7, QTableWidgetItem(c.allocation_state.value))
         self.table.blockSignals(False)
         self.table_stack.setCurrentWidget(self.table if self.filtered_candidates else self.empty)
         if self.all_candidates and not self.filtered_candidates:
@@ -351,7 +352,7 @@ class RecoveryResultsPage(Page):
         self._set_all(Qt.CheckState.Unchecked)
 
     def _select_validated_only(self) -> None:
-        self._set_all(Qt.CheckState.Checked, CandidateStatus.PREVIEW_VALIDATED)
+        self._set_all(Qt.CheckState.Checked, CandidateStatus.STRUCTURE_VALIDATED)
 
     def _get_selected_candidate_ids(self) -> list[str]:
         selected: list[str] = []

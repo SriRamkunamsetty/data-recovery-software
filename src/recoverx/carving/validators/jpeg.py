@@ -43,6 +43,20 @@ _SOF_MARKERS = {
     0xCF,
 }
 
+# Valid markers that can appear after a Scan (e.g., progressive/multi-scan JPEGs)
+_POST_SOS_MARKERS = frozenset(
+    {
+        0xC4,  # DHT
+        0xCC,  # DAC
+        0xDA,  # SOS
+        0xDB,  # DQT
+        0xDC,  # DNL
+        0xDD,  # DRI
+        0xFE,  # COM
+        *range(0xE0, 0xF0),  # APP0..APP15
+    }
+)
+
 
 class JpegValidator(FormatValidator):
     """Walks raw JPEG marker streams and properly handles embedded EXIF thumbnails."""
@@ -100,17 +114,18 @@ class JpegValidator(FormatValidator):
         hasher.update(_JPEG_SOI)
 
         while current_offset - header_offset < max_len:
+            marker_start = current_offset
             # Read next 2 bytes for marker
             bytes_left = max_len - (current_offset - header_offset)
             read_chunk_len = min(bytes_left, 4096)
             try:
                 buf = device.read_at(current_offset, read_chunk_len)
             except DeviceReadError:
-                return self._truncated_result(header_offset, current_offset, hasher, "Read error")
+                return self._truncated_result(header_offset, marker_start, hasher, "Read error")
 
             if len(buf) < 2:
                 return self._truncated_result(
-                    header_offset, current_offset, hasher, "Unexpected EOF reading marker"
+                    header_offset, marker_start, hasher, "Unexpected EOF reading marker"
                 )
 
             # Skip consecutive 0xFF padding bytes
@@ -121,18 +136,19 @@ class JpegValidator(FormatValidator):
             if idx == 0 or idx >= len(buf):
                 # Malformed marker stream or trailing padding
                 return self._truncated_result(
-                    header_offset, current_offset, hasher, "Invalid marker alignment"
+                    header_offset, marker_start, hasher, "Invalid marker alignment"
                 )
 
             marker = buf[idx]
+            marker_prefix = buf[: idx + 1]
             current_offset += idx + 1
 
             # Check for EOI
             if marker == 0xD9:  # EOI
                 total_size = current_offset - header_offset
-                hasher.update(buf[: idx + 1])
+                hasher.update(marker_prefix)
                 status = (
-                    CandidateStatus.PREVIEW_VALIDATED
+                    CandidateStatus.STRUCTURE_VALIDATED
                     if has_sof and has_sos
                     else CandidateStatus.SIGNATURE_MATCHED
                 )
@@ -147,27 +163,36 @@ class JpegValidator(FormatValidator):
 
             # Standalone markers without payload length
             if marker in _STANDALONE_MARKERS:
-                hasher.update(buf[: idx + 1])
+                hasher.update(marker_prefix)
                 continue
 
             # Variable length marker: read 2-byte big-endian length
             len_offset = current_offset
+            if max_len - (len_offset - header_offset) < 2:
+                return self._truncated_result(
+                    header_offset, marker_start, hasher, "Truncated segment length"
+                )
             try:
                 len_bytes = device.read_at(len_offset, 2)
             except DeviceReadError:
                 return self._truncated_result(
-                    header_offset, current_offset, hasher, "Read error on segment length"
+                    header_offset, marker_start, hasher, "Read error on segment length"
                 )
 
             if len(len_bytes) < 2:
                 return self._truncated_result(
-                    header_offset, current_offset, hasher, "Truncated segment length"
+                    header_offset, marker_start, hasher, "Truncated segment length"
                 )
 
             (seg_len,) = struct.unpack(">H", len_bytes)
             if seg_len < 2:
                 return self._truncated_result(
-                    header_offset, current_offset, hasher, f"Corrupt segment length: {seg_len}"
+                    header_offset, marker_start, hasher, f"Corrupt segment length: {seg_len}"
+                )
+
+            if seg_len > max_len - (len_offset - header_offset):
+                return self._truncated_result(
+                    header_offset, marker_start, hasher, "Truncated segment payload"
                 )
 
             if marker in _SOF_MARKERS:
@@ -182,37 +207,45 @@ class JpegValidator(FormatValidator):
                 )
 
             # Read and hash the segment payload
-            payload_to_read = min(seg_len, max_len - (len_offset - header_offset))
             try:
-                seg_data = device.read_at(len_offset, payload_to_read)
+                seg_data = device.read_at(len_offset, seg_len)
             except DeviceReadError:
                 return self._truncated_result(
-                    header_offset, current_offset, hasher, "Read error in segment payload"
+                    header_offset, marker_start, hasher, "Read error in segment payload"
                 )
 
-            hasher.update(b"\xff" + bytes([marker]))
+            if len(seg_data) < seg_len:
+                return self._truncated_result(
+                    header_offset, marker_start, hasher, "Truncated segment payload"
+                )
+
+            hasher.update(marker_prefix)
             hasher.update(seg_data)
             current_offset = len_offset + seg_len
 
             # If this was SOS (Start of Scan), entropy data follows until next marker
             if marker == 0xDA:
-                entropy_result = self._scan_entropy_data(
+                kind, end_offset, notes = self._scan_entropy_data(
                     device, current_offset, header_offset, max_len, hasher
                 )
-                if entropy_result is not None:
-                    status, eoi_offset, notes = entropy_result
+                if kind == "EOI":
+                    status = (
+                        CandidateStatus.STRUCTURE_VALIDATED
+                        if has_sof and has_sos
+                        else CandidateStatus.SIGNATURE_MATCHED
+                    )
                     return ValidationResult(
                         status=status,
-                        size_bytes=eoi_offset - header_offset,
+                        size_bytes=end_offset - header_offset,
                         extension=self.default_extension,
                         sha256=hasher.hexdigest(),
                         notes=notes,
                         inner_ranges_to_skip=inner_skip_ranges,
                     )
-                else:
-                    return self._truncated_result(
-                        header_offset, current_offset, hasher, "Truncated entropy stream"
-                    )
+                if kind == "MARKER":
+                    current_offset = end_offset
+                    continue
+                return self._truncated_result(header_offset, end_offset, hasher, notes)
 
         return self._truncated_result(
             header_offset, current_offset, hasher, "Reached search limit before EOI"
@@ -225,8 +258,8 @@ class JpegValidator(FormatValidator):
         header_offset: int,
         max_len: int,
         hasher: "hashlib._Hash",
-    ) -> tuple[CandidateStatus, int, str] | None:
-        """Scan through JPEG entropy-coded scan data for the terminating EOI marker."""
+    ) -> tuple[str, int, str]:
+        """Scan through JPEG entropy-coded scan data for EOI or next inter-scan marker."""
         curr = start_offset
         chunk_size = 64 * 1024
 
@@ -236,10 +269,10 @@ class JpegValidator(FormatValidator):
             try:
                 chunk = device.read_at(curr, to_read)
             except DeviceReadError:
-                return None
+                return ("TRUNCATED", curr, "Read error in entropy stream")
 
             if not chunk:
-                return None
+                return ("TRUNCATED", curr, "Truncated entropy stream")
 
             pos = 0
             while True:
@@ -247,6 +280,10 @@ class JpegValidator(FormatValidator):
                 if ff_pos == -1 or ff_pos + 1 >= len(chunk):
                     # No marker in chunk, or 0xFF at very end
                     if ff_pos != -1 and ff_pos == len(chunk) - 1:
+                        if ff_pos == 0 or curr + len(chunk) >= header_offset + max_len:
+                            hasher.update(chunk)
+                            curr += len(chunk)
+                            return ("TRUNCATED", curr, "Truncated entropy stream")
                         hasher.update(chunk[:ff_pos])
                         curr += ff_pos
                     else:
@@ -256,25 +293,34 @@ class JpegValidator(FormatValidator):
 
                 next_byte = chunk[ff_pos + 1]
 
-                # If byte is 0x00 (escaped FF) or RST0..RST7 (0xD0..0xD7), continue scan
-                if next_byte == 0x00 or (0xD0 <= next_byte <= 0xD7) or next_byte == 0xFF:
+                # Fill byte 0xFF: advance by 1 so the second 0xFF can start a marker
+                if next_byte == 0xFF:
+                    pos = ff_pos + 1
+                    continue
+
+                # Escaped 0xFF (0x00) or RST0..RST7 (0xD0..0xD7): continue scan
+                if next_byte == 0x00 or (0xD0 <= next_byte <= 0xD7):
                     pos = ff_pos + 2
                     continue
 
                 if next_byte == 0xD9:  # EOI!
                     eoi_offset = curr + ff_pos + 2
                     hasher.update(chunk[: ff_pos + 2])
-                    return (CandidateStatus.PREVIEW_VALIDATED, eoi_offset, "Valid EOI reached")
+                    return ("EOI", eoi_offset, "Valid EOI reached")
+
+                if next_byte in _POST_SOS_MARKERS:
+                    hasher.update(chunk[:ff_pos])
+                    return ("MARKER", curr + ff_pos, "")
 
                 # Any other marker terminates the entropy scan
                 hasher.update(chunk[:ff_pos])
                 return (
-                    CandidateStatus.TRUNCATED,
+                    "TRUNCATED",
                     curr + ff_pos,
                     f"Unexpected marker 0xFF{next_byte:02X} before EOI",
                 )
 
-        return None
+        return ("TRUNCATED", curr, "Truncated entropy stream")
 
     def _truncated_result(
         self,

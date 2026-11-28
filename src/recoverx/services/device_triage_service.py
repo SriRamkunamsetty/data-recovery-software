@@ -5,6 +5,7 @@ import logging
 from recoverx.domain.enums import DeviceTriageStatus
 from recoverx.domain.session import DeviceTriageResult
 from recoverx.filesystems.exfat.parser import ExFatFileSystem
+from recoverx.filesystems.ext4.parser import Ext4FileSystem
 from recoverx.filesystems.fat.parser import FatFileSystem
 from recoverx.filesystems.ntfs.parser import NtfsFileSystem
 from recoverx.infrastructure.storage.base import DeviceReadError, ReadOnlyBlockDevice
@@ -30,6 +31,7 @@ class DeviceTriageService:
         self._fat_parser = FatFileSystem()
         self._exfat_parser = ExFatFileSystem()
         self._ntfs_parser = NtfsFileSystem()
+        self._ext4_parser = Ext4FileSystem()
 
     def triage_device(self, device: ReadOnlyBlockDevice) -> DeviceTriageResult:
         """Evaluate a read-only block device and classify its condition."""
@@ -88,6 +90,7 @@ class DeviceTriageService:
             self._fat_parser.detect(device, base_offset=0)
             or self._exfat_parser.detect(device, base_offset=0)
             or self._ntfs_parser.detect(device, base_offset=0)
+            or self._ext4_parser.detect(device, base_offset=0)
         ):
             return DeviceTriageResult(
                 status=DeviceTriageStatus.SUPPORTED_FILESYSTEM,
@@ -149,6 +152,7 @@ class DeviceTriageService:
                 self._fat_parser.detect(device, base_offset=offset)
                 or self._exfat_parser.detect(device, base_offset=offset)
                 or self._ntfs_parser.detect(device, base_offset=offset)
+                or self._ext4_parser.detect(device, base_offset=offset)
             ):
                 has_supported_fs = True
                 break
@@ -174,3 +178,62 @@ class DeviceTriageService:
             can_scan=True,
             recommend_imaging=False,
         )
+
+    def detect_capacity_wraparound(
+        self,
+        device: ReadOnlyBlockDevice,
+        candidate_boundaries: list[int] | None = None,
+    ) -> tuple[bool, str]:
+        """Opt-in read-only probe checking whether high LBA reads alias low offsets.
+
+        Called only on explicit user request, never during passive discovery/triage.
+        Never marks a drive 'fake'; reports 'Suspected capacity wraparound' when
+        two non-zero offset pairs mirror verbatim across a power-of-2 modulo boundary.
+        """
+        if device.size_bytes <= 0:
+            return False, "Device capacity is zero; wraparound check skipped."
+
+        sector_len = min(512, device.logical_sector_size, device.size_bytes)
+        try:
+            low_sec0 = device.read_at(0, sector_len)
+            probe2_off = min(sector_len, max(0, device.size_bytes - sector_len))
+            low_sec1 = device.read_at(probe2_off, sector_len) if probe2_off > 0 else low_sec0
+        except DeviceReadError as exc:
+            return False, f"Wraparound check aborted due to read error: {exc}"
+
+        if not any(low_sec0) or (probe2_off > 0 and not any(low_sec1)):
+            return (
+                False,
+                "Insufficient non-zero low-sector signatures to verify address wraparound.",
+            )
+
+        if candidate_boundaries is None:
+            boundaries: list[int] = []
+            b = max(65536, device.logical_sector_size * 16)
+            while b < device.size_bytes:
+                boundaries.append(b)
+                b *= 2
+        else:
+            boundaries = [b for b in candidate_boundaries if 0 < b < device.size_bytes]
+
+        for boundary in boundaries:
+            if boundary + probe2_off + sector_len > device.size_bytes:
+                continue
+            try:
+                high_sec0 = device.read_at(boundary, sector_len)
+                high_sec1 = (
+                    device.read_at(boundary + probe2_off, sector_len)
+                    if probe2_off > 0
+                    else high_sec0
+                )
+            except DeviceReadError:
+                continue
+
+            if high_sec0 == low_sec0 and high_sec1 == low_sec1:
+                return (
+                    True,
+                    f"Suspected capacity wraparound: non-zero sectors at offset 0 and {probe2_off} "
+                    f"mirrored identically at modulo boundary {boundary} B.",
+                )
+
+        return False, "No capacity wraparound signature observed across sampled offsets."

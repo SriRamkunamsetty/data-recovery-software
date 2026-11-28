@@ -92,6 +92,14 @@ class SqliteValidator(FormatValidator):
             )
 
         # Check B-tree page 1 header at offset 100
+        if len(hdr) < 101:
+            return ValidationResult(
+                status=CandidateStatus.TRUNCATED,
+                size_bytes=len(hdr),
+                extension=self.default_extension,
+                notes="Truncated SQLite DB before page 1 B-tree header",
+            )
+
         page1_type = hdr[100]
         # 0x02 = interior index, 0x05 = interior table, 0x0A = leaf index, 0x0D = leaf table
         if page1_type not in (0x02, 0x05, 0x0A, 0x0D):
@@ -102,16 +110,27 @@ class SqliteValidator(FormatValidator):
                 notes=f"Invalid page 1 B-tree type: 0x{page1_type:02X}",
             )
 
-        total_size = page_size * max(1, page_count)
-        if total_size > max_search_bytes:
-            total_size = page_size
-
-        if header_offset + total_size <= device.size_bytes:
+        declared_total_size = page_size * max(1, page_count)
+        if declared_total_size > max_search_bytes:
+            avail_bytes = min(device.size_bytes - header_offset, max_search_bytes)
             return ValidationResult(
-                status=CandidateStatus.PREVIEW_VALIDATED,
-                size_bytes=total_size,
+                status=CandidateStatus.TRUNCATED,
+                size_bytes=avail_bytes,
                 extension=self.default_extension,
-                notes=f"Valid SQLite DB: {page_count} pages @ {page_size} B ({total_size} B)",
+                notes=(
+                    f"SQLite declared size {declared_total_size} B exceeds search limit "
+                    f"{max_search_bytes} B"
+                ),
+            )
+
+        if header_offset + declared_total_size <= device.size_bytes:
+            return ValidationResult(
+                status=CandidateStatus.STRUCTURE_VALIDATED,
+                size_bytes=declared_total_size,
+                extension=self.default_extension,
+                notes=(
+                    f"Valid SQLite DB: {page_count} pages @ {page_size} B ({declared_total_size} B)"
+                ),
             )
 
         avail_bytes = device.size_bytes - header_offset
@@ -119,5 +138,5 @@ class SqliteValidator(FormatValidator):
             status=CandidateStatus.TRUNCATED,
             size_bytes=avail_bytes,
             extension=self.default_extension,
-            notes=f"Truncated SQLite DB (expected {total_size} B, got {avail_bytes} B)",
+            notes=(f"Truncated SQLite DB (expected {declared_total_size} B, got {avail_bytes} B)"),
         )

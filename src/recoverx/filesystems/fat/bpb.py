@@ -5,7 +5,12 @@ from dataclasses import dataclass
 
 from recoverx.domain.enums import FileSystemType
 from recoverx.filesystems.base import CorruptedBootSectorError
-from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
+from recoverx.infrastructure.storage.base import (
+    DeviceClosedError,
+    DeviceOutOfBoundsError,
+    DeviceReadError,
+    ReadOnlyBlockDevice,
+)
 
 BOOT_SIGNATURE = b"\x55\xaa"
 
@@ -264,7 +269,8 @@ class FatBpb:
         Raises:
             CorruptedBootSectorError: If neither primary nor backup boot sectors are valid.
         """
-        # 1. Try reading primary boot sector (sector 0)
+        sector_0: bytes | None = None
+        primary_err: Exception
         try:
             sector_0 = reader.read_at(base_offset, 512)
             return cls.from_bytes(
@@ -273,19 +279,51 @@ class FatBpb:
                 device_size_bytes=reader.size_bytes,
                 is_backup=False,
             )
-        except CorruptedBootSectorError as primary_err:
-            # 2. If primary failed, attempt backup boot sector (sector 6 on FAT32)
-            backup_offset = base_offset + (6 * 512)
-            if backup_offset + 512 <= reader.size_bytes:
-                try:
-                    sector_backup = reader.read_at(backup_offset, 512)
-                    return cls.from_bytes(
-                        sector_backup,
-                        base_offset=base_offset,
-                        device_size_bytes=reader.size_bytes,
-                        is_backup=True,
-                    )
-                except CorruptedBootSectorError:
-                    pass
-            # Re-raise primary error if backup also failed
+        except (
+            CorruptedBootSectorError,
+            DeviceReadError,
+            DeviceOutOfBoundsError,
+            DeviceClosedError,
+        ) as exc:
+            primary_err = exc
+
+        # 2. Primary failed: probe backup boot sector (typically sector 6 * bytes_per_sector).
+        candidate_probes: list[tuple[int, int]] = []
+        if sector_0 is not None and len(sector_0) >= 52:
+            (s0_bps,) = struct.unpack_from("<H", sector_0, 11)
+            (s0_fat16,) = struct.unpack_from("<H", sector_0, 22)
+            (s0_bk,) = struct.unpack_from("<H", sector_0, 50)
+            if s0_bps in (512, 1024, 2048, 4096) and s0_fat16 == 0 and s0_bk > 0:
+                candidate_probes.append((s0_bk, s0_bps))
+
+        for bps in (reader.logical_sector_size, 512, 1024, 2048, 4096):
+            if bps in (512, 1024, 2048, 4096) and (6, bps) not in candidate_probes:
+                candidate_probes.append((6, bps))
+
+        for bk_sec, bps in candidate_probes:
+            backup_offset = base_offset + (bk_sec * bps)
+            if backup_offset + 512 > reader.size_bytes:
+                continue
+            try:
+                sector_backup = reader.read_at(backup_offset, 512)
+                backup_bpb = cls.from_bytes(
+                    sector_backup,
+                    base_offset=base_offset,
+                    device_size_bytes=reader.size_bytes,
+                    is_backup=True,
+                )
+                if backup_bpb.bytes_per_sector == bps:
+                    return backup_bpb
+            except (
+                CorruptedBootSectorError,
+                DeviceReadError,
+                DeviceOutOfBoundsError,
+                DeviceClosedError,
+            ):
+                continue
+
+        if isinstance(primary_err, CorruptedBootSectorError):
             raise primary_err
+        raise CorruptedBootSectorError(
+            f"Failed to read FAT boot sector at offset {base_offset}: {primary_err}"
+        ) from primary_err

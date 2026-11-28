@@ -1,6 +1,6 @@
 # Security Policy and Threat Model
 
-RecoverX is designed to operate safely in forensic environments and handle untrusted, damaged, or adversarial data inputs without endangering the host system or compromising user privacy.
+RecoverX is designed to operate safely in forensic environments and handle untrusted, damaged, or adversarial data inputs without endangering the host system or compromising user privacy. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the detailed trust-boundary matrix.
 
 ---
 
@@ -25,15 +25,15 @@ RecoverX is designed to operate safely in forensic environments and handle untru
 |       | (Untrusted candidate data)      | (Elevated disk handle requests)
 |       v                                 v
 |  +---------------------------+    +----------------------------------+   |
-|  | Out-of-Process Preview    |    | Local Named Pipe IPC             |   |
-|  | Sandbox (Killable worker) |    | (\\.\pipe\recoverx_read_helper)  |   |
+|  | Out-of-Process Preview    |    | Local Named Pipe IPC (RXH2)      |   |
+|  | Sandbox (Killable worker) |    | (\\.\pipe\rxh2_<random>)         |   |
 |  +---------------------------+    +----------------------------------+   |
 +---------------------------------------------------|----------------------+
                                                     | UAC "runas" Elevation
                                                     v
                                     +----------------------------------+
                                     | ELEVATED READ HELPER PROCESS     |
-                                    | (Read-only, bounds-verified I/O) |
+                                    | (Read-only, identity-verified)   |
                                     +----------------------------------+
 ```
 
@@ -41,7 +41,7 @@ RecoverX is designed to operate safely in forensic environments and handle untru
 - Any data read from a storage device or disk image is treated as potentially adversarial.
 - Filesystems may contain intentional corruptions, recursive directory loops, torn writes, or crafted partition boundaries.
 - **Defenses:**
-  - Strict bounds validation on all header sizes, cluster counts, and record offsets.
+  - Strict bounds validation on all header sizes, cluster counts, and record offsets, backed by `AppConfig` ceilings (`max_fat_chain_length`, `max_directory_entries`, `max_mft_records`, `max_data_runs_per_attr`, `max_gpt_partitions`, `max_zip_entries`, `max_declared_file_size_bytes`).
   - Recursion depth limits and cycle detection when reconstructing directory paths.
   - Integer overflow prevention using Python's arbitrary-precision integers and explicit length checks before allocating memory.
   - No unsafe deserialization (the `pickle` module is completely prohibited; only typed JSON and strict binary structs are used).
@@ -49,17 +49,18 @@ RecoverX is designed to operate safely in forensic environments and handle untru
 ### B. Untrusted File Previews
 - Opening or decoding untrusted files (e.g. malformed JPEGs, crafted PDFs, corrupted ZIP archives) inside the main application could trigger memory corruption vulnerabilities in media codecs.
 - **Defenses:**
-  - All preview decoding is isolated inside a dedicated subprocess (`PreviewSandbox`).
-  - Worker processes have a hard 10 MiB input cap, downscale images exceeding 4096px, and are subjected to a 3.0s hard execution timeout.
-  - If a worker crashes, hangs, or encounters an out-of-memory exception, it is immediately terminated by the host process. The GUI displays an "Unverified / Corrupted" badge and never crashes.
+  - All preview decoding is isolated inside a dedicated child subprocess (`PreviewSandbox`).
+  - Worker processes run with a stripped environment (`TEMP`-isolated profile paths), a `10 MiB` input cap, an `8 MiB` stdout cap, pre-decode `QImageReader` dimension/allocation limits (`16,384 px` / `32M` pixels / `64 MiB`), and a `5.0s` timeout (`AppConfig.preview_timeout_seconds`).
+  - On Windows, the child runs inside a Win32 Job Object enforcing process memory limit (`256 MiB`), single active process (`ActiveProcessLimit=1`), UI restrictions (`BasicUIRestrictions`), and kill-on-close (with `RLIMIT_AS` on POSIX). (Note: the worker uses the same user token without an explicit restricted-SID token on Windows.)
+  - If a worker crashes, hangs, or fails decoding, it is killed safely and the candidate receives `Unverified` with a factual reason string. Only successful sandbox decoding sets `Preview validated` (`CLAUDE.md` Rule 7, enforced statically by `tests/safety/test_status_model_safety.py`).
 
 ### C. Elevation Boundary (Least Privilege)
 - RecoverX GUI and core recovery engines run at standard user level (`asInvoker`).
 - Administrative privileges are required on Windows only to acquire low-level `CreateFileW` handles to physical block devices (`\\.\PhysicalDriveX`).
 - **Defenses:**
-  - Elevation is isolated to a standalone, minimal read helper service (`ElevatedReadHelperService`).
-  - Communication occurs over a local Windows named pipe (`\\.\pipe\recoverx_read_helper_*`).
-  - The helper accepts only read commands (`OPEN`, `READ`, `CANCEL`, `CLOSE`, `EXIT`) and strictly verifies offset and length ranges against the declared device capacity. It has zero capability to issue write commands.
+  - Elevation is isolated to a standalone, minimal read helper service (`ElevatedReadHelperService`, `RXH2` protocol).
+  - Communication uses binary length-prefixed framing (`RXH2`, no base64/JSON) over a private random 128-bit pipe (`\\.\pipe\rxh2_<random>`) created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, single instance (`nMaxInstances=1`), caller-SID ACL, `GetNamedPipeClientProcessId` + SID verification, `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` on client connect, and a 256-bit HMAC-SHA256 `AUTH` session secret.
+  - `OPEN` accepts only validated physical disk identity attributes and re-enumerates disks inside the helper (refusing system/boot/page-file disks and unconfirmed fixed disks). It never accepts a client-supplied path, caps `READ` requests at 1 MiB, supports non-blocking `CancelIoEx`, and auto-terminates on parent exit or idle timeout.
 
 ### D. Data Privacy and Zero Network Access
 - RecoverX performs data recovery locally.
@@ -71,9 +72,9 @@ RecoverX is designed to operate safely in forensic environments and handle untru
 ## 2. Destination Safety and Write Protection
 
 - **Read-Only Source Invariant:** `ReadOnlyBlockDevice` and `WindowsRawDeviceReader` never request `GENERIC_WRITE` access or issue modifying `DeviceIoControl` commands (`FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`).
-- **Physical Disk Separation:** `validate_destination_directory` verifies that the target path does not share a volume or physical disk with the source medium.
-- **Safe Staging:** Recovered files are written to `.recoverx_partial_*.tmp` temporary files and validated by SHA-256 before being atomically moved into place with `os.replace`.
-- **Path Sanitization:** Filenames are sanitized to neutralize Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`), Alternate Data Streams (`:`), illegal characters, and directory traversal sequences (`../`).
+- **Physical Disk Separation:** `validate_destination_directory` verifies that the target path and `work_directory` (`%LOCALAPPDATA%\RecoverX` by default) do not share a volume or physical disk with the source medium.
+- **Safe Staging:** Recovered files are staged to `.recoverx_tmp_*.part` temporary files, flushed with `os.fsync()`, independently re-read from disk to verify SHA-256, and atomically finalized with `os.replace`.
+- **Path Sanitization:** Filenames are sanitized to neutralize all 22 Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`), Alternate Data Streams (`:`), illegal characters, and directory traversal sequences (`../`).
 
 ---
 

@@ -173,6 +173,7 @@ class NtfsBootSector:
             CorruptedBootSectorError: If neither primary nor backup boot sector is valid.
         """
         primary_err: Exception | None = None
+        primary_data: bytes | None = None
         try:
             primary_data = reader.read_at(base_offset, 512)
             return cls.from_bytes(primary_data, base_offset=base_offset, is_backup=False)
@@ -184,15 +185,29 @@ class NtfsBootSector:
         ) as exc:
             primary_err = exc
 
-        # Try backup boot sector at the end of the device/partition
-        # Typically located at base_offset + reader.size_bytes - 512
-        try:
-            backup_offset = base_offset + reader.size_bytes - 512
-            if backup_offset > base_offset:
+        # Try backup boot sector at the end of the volume / device
+        candidate_offsets: list[int] = []
+        if primary_data is not None and len(primary_data) >= 48:
+            p_bps = struct.unpack_from("<H", primary_data, 11)[0]
+            p_total = struct.unpack_from("<Q", primary_data, 40)[0]
+            if p_bps in (512, 1024, 2048, 4096) and p_total > 1:
+                candidate_offsets.append(base_offset + (p_total - 1) * p_bps)
+                candidate_offsets.append(base_offset + p_total * p_bps)
+
+        for bps in (reader.logical_sector_size, 512, 4096):
+            if bps in (512, 1024, 2048, 4096):
+                off = reader.size_bytes - bps
+                if off not in candidate_offsets:
+                    candidate_offsets.append(off)
+
+        for backup_offset in candidate_offsets:
+            if backup_offset <= base_offset or backup_offset + 512 > reader.size_bytes:
+                continue
+            try:
                 backup_data = reader.read_at(backup_offset, 512)
                 return cls.from_bytes(backup_data, base_offset=base_offset, is_backup=True)
-        except Exception:
-            pass
+            except Exception:
+                continue
 
         raise CorruptedBootSectorError(
             f"Failed to read valid NTFS boot sector at offset {base_offset}: {primary_err}"

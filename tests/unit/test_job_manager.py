@@ -87,6 +87,54 @@ def test_destination_conflict_refused(tmp_path: Path) -> None:
     assert not manager.is_destination_active(dest_dir)
 
 
+def test_destination_conflict_case_and_parent_nesting(tmp_path: Path) -> None:
+    """Nested, parent, equal, and case-variant destination paths are detected consistently."""
+    manager = JobManager()
+    parent_dir = tmp_path / "Recovered_Case"
+    child_dir = parent_dir / "Photos"
+    case_variant_child = tmp_path / "recovered_case" / "Photos"
+
+    with manager.run_job(
+        job_id="job_child",
+        session_id="sess_1",
+        job_type="recovery",
+        source_identifier="DISK_SRC_1",
+        destination_path=child_dir,
+    ):
+        # Parent directory containing an active destination conflicts
+        with pytest.raises(DestinationConflictError, match="conflicts with active job"):
+            manager.register_job(
+                job_id="job_parent",
+                session_id="sess_2",
+                job_type="recovery",
+                source_identifier="DISK_SRC_2",
+                destination_path=parent_dir,
+            )
+
+        # Equal path conflicts
+        with pytest.raises(DestinationConflictError, match="conflicts with active job"):
+            manager.register_job(
+                job_id="job_equal",
+                session_id="sess_3",
+                job_type="recovery",
+                source_identifier="DISK_SRC_3",
+                destination_path=child_dir,
+            )
+
+        # Case-variant check (strictly required on Windows case-insensitive paths)
+        import os
+
+        if os.name == "nt":
+            with pytest.raises(DestinationConflictError, match="conflicts with active job"):
+                manager.register_job(
+                    job_id="job_case",
+                    session_id="sess_4",
+                    job_type="recovery",
+                    source_identifier="DISK_SRC_4",
+                    destination_path=case_variant_child,
+                )
+
+
 def test_job_cancellation_signaling() -> None:
     """Test cooperative cancellation token signaling and handling."""
     manager = JobManager()

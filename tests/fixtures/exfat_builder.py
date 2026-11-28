@@ -58,8 +58,11 @@ class SyntheticExFatBuilder:
         self.bytes_per_sec = bytes_per_sector
         self.sec_per_clus = sectors_per_cluster
         self.total_sectors = total_sectors
-        self._files_to_add: list[tuple[str, str, bytes, bool, bool, bool, bool]] = []
-        # (filename, subpath, content, is_deleted, is_overwritten, no_fat_chain, corrupt_checksum)
+        self._files_to_add: list[
+            tuple[str, str, bytes, bool, bool, bool, bool, bool, int | None]
+        ] = []
+        # (filename, subpath, content, is_deleted, is_overwritten, no_fat_chain,
+        #  corrupt_checksum, fragmented, valid_data_length)
 
     def add_file(
         self,
@@ -70,10 +73,22 @@ class SyntheticExFatBuilder:
         is_overwritten: bool = False,
         no_fat_chain: bool = True,
         corrupt_checksum: bool = False,
+        fragmented: bool = False,
+        valid_data_length: int | None = None,
     ) -> "SyntheticExFatBuilder":
         """Queue a file for inclusion in the generated exFAT image."""
         self._files_to_add.append(
-            (filename, subpath, content, is_deleted, is_overwritten, no_fat_chain, corrupt_checksum)
+            (
+                filename,
+                subpath,
+                content,
+                is_deleted,
+                is_overwritten,
+                no_fat_chain,
+                corrupt_checksum,
+                fragmented,
+                valid_data_length,
+            )
         )
         return self
 
@@ -89,7 +104,7 @@ class SyntheticExFatBuilder:
         image = bytearray(total_size)
 
         # Geometry calculations
-        sec_shift = 9 if bps == 512 else 12
+        sec_shift = {512: 9, 1024: 10, 2048: 11, 4096: 12}[bps]
         clus_shift = 0
         temp_spc = spc
         while temp_spc > 1:
@@ -131,10 +146,7 @@ class SyntheticExFatBuilder:
         # 2. Assemble Main Boot Region (Sectors 0..11)
         vbr_main = bytearray(12 * bps)
         vbr_main[0:bps] = boot_sector
-        # Sectors 1..8 zeroed, Sector 9 OEM params (zeroed), Sector 10 reserved
-        # Calculate VBR checksum across sectors 0..10
         vbr_checksum = calculate_exfat_vbr_checksum(bytes(vbr_main[0 : 11 * bps]), bps)
-        # Sector 11: Repeat 32-bit checksum pattern across entire sector
         sec11_data = bytearray(bps)
         for i in range(0, bps, 4):
             struct.pack_into("<I", sec11_data, i, vbr_checksum)
@@ -144,7 +156,18 @@ class SyntheticExFatBuilder:
         image[0 : 12 * bps] = vbr_main
         image[12 * bps : 24 * bps] = vbr_main
 
-        # 3. Allocation Bitmap Initialization
+        # 3. FAT Table & Allocation Bitmap Initialization
+        fat_bytes = bytearray(fat_length * bps)
+
+        def set_fat_entry(clus_num: int, val: int) -> None:
+            struct.pack_into("<I", fat_bytes, clus_num * 4, val)
+
+        set_fat_entry(0, 0xFFFFFFF8)
+        set_fat_entry(1, 0xFFFFFFFF)
+        set_fat_entry(root_clus, 0xFFFFFFFF)
+        set_fat_entry(bitmap_clus, 0xFFFFFFFF)
+        set_fat_entry(upcase_clus, 0xFFFFFFFF)
+
         bitmap_bytes_len = (cluster_count + 7) // 8
         bitmap_bytes = bytearray(bitmap_bytes_len)
 
@@ -203,34 +226,50 @@ class SyntheticExFatBuilder:
             is_overwritten,
             no_fat_chain,
             corrupt_chk,
+            fragmented,
+            valid_data_length,
         ) in self._files_to_add:
             content_size = len(content)
             clusters_needed = (
                 (content_size + cluster_size - 1) // cluster_size if content_size > 0 else 0
             )
 
-            file_first_cluster = next_free_clus if clusters_needed > 0 else 0
-
-            # Write file payload into data clusters
+            allocated_clusters: list[int] = []
             if clusters_needed > 0:
+                stride = 2 if (fragmented and not no_fat_chain and clusters_needed > 1) else 1
                 for idx in range(clusters_needed):
-                    clus = file_first_cluster + idx
-                    clus_off = cluster_to_offset(clus)
-                    chunk_start = idx * cluster_size
-                    chunk = content[chunk_start : chunk_start + cluster_size]
-                    image[clus_off : clus_off + len(chunk)] = chunk
+                    clus = next_free_clus
+                    allocated_clusters.append(clus)
+                    if stride == 2 and idx < clusters_needed - 1:
+                        # Mark gap cluster occupied so data is physically fragmented
+                        set_bitmap_bit(clus + 1, True)
+                        set_fat_entry(clus + 1, 0xFFFFFFFF)
+                    next_free_clus += stride
 
-                    # Set allocation bitmap bit
-                    if not is_del:
-                        set_bitmap_bit(clus, True)
-                    elif is_overwritten:
-                        # Overwritten file has cluster marked allocated in bitmap!
-                        set_bitmap_bit(clus, True)
-                    else:
-                        # Deleted file has cluster cleared to 0 (free) in bitmap!
-                        set_bitmap_bit(clus, False)
+            file_first_cluster = allocated_clusters[0] if allocated_clusters else 0
 
-                next_free_clus += clusters_needed
+            # Write file payload into data clusters & update bitmap / FAT
+            for idx, clus in enumerate(allocated_clusters):
+                clus_off = cluster_to_offset(clus)
+                chunk_start = idx * cluster_size
+                chunk = content[chunk_start : chunk_start + cluster_size]
+                image[clus_off : clus_off + len(chunk)] = chunk
+
+                if not is_del or is_overwritten:
+                    set_bitmap_bit(clus, True)
+                else:
+                    set_bitmap_bit(clus, False)
+
+                if not no_fat_chain:
+                    is_last = idx == len(allocated_clusters) - 1
+                    set_fat_entry(clus, 0xFFFFFFFF if is_last else allocated_clusters[idx + 1])
+
+            vdl = (
+                content_size if valid_data_length is None else min(valid_data_length, content_size)
+            )
+            effective_content = (
+                content[:vdl] + (b"\x00" * (content_size - vdl)) if vdl < content_size else content
+            )
 
             # Create File Directory Entry Set
             entry_set_bytes = self._create_file_entry_set(
@@ -240,6 +279,7 @@ class SyntheticExFatBuilder:
                 is_deleted=is_del,
                 no_fat_chain=no_fat_chain,
                 corrupt_checksum=corrupt_chk,
+                valid_data_length=vdl,
             )
             root_entries.extend(entry_set_bytes)
 
@@ -247,8 +287,8 @@ class SyntheticExFatBuilder:
                 ExpectedExFatFile(
                     filename=filename,
                     relative_path=filename if not subpath else f"{subpath}/{filename}",
-                    content=content,
-                    sha256_hash=hashlib.sha256(content).hexdigest(),
+                    content=effective_content,
+                    sha256_hash=hashlib.sha256(effective_content).hexdigest(),
                     is_deleted=is_del,
                     is_overwritten=is_overwritten,
                     no_fat_chain=no_fat_chain,
@@ -258,11 +298,26 @@ class SyntheticExFatBuilder:
                 )
             )
 
-        # Write root directory cluster into image
-        root_off = cluster_to_offset(root_clus)
-        image[root_off : root_off + len(root_entries)] = root_entries
+        # Write root directory clusters into image (chaining via FAT if >1 cluster)
+        if len(root_entries) <= cluster_size:
+            root_off = cluster_to_offset(root_clus)
+            image[root_off : root_off + len(root_entries)] = root_entries
+        else:
+            dir_clusters_needed = (len(root_entries) + cluster_size - 1) // cluster_size
+            dir_clusters = [root_clus] + [
+                next_free_clus + i for i in range(dir_clusters_needed - 1)
+            ]
+            next_free_clus += dir_clusters_needed - 1
+            for idx, dclus in enumerate(dir_clusters):
+                set_bitmap_bit(dclus, True)
+                is_last = idx == len(dir_clusters) - 1
+                set_fat_entry(dclus, 0xFFFFFFFF if is_last else dir_clusters[idx + 1])
+                slice_bytes = root_entries[idx * cluster_size : (idx + 1) * cluster_size]
+                d_off = cluster_to_offset(dclus)
+                image[d_off : d_off + len(slice_bytes)] = slice_bytes
 
-        # Write Allocation Bitmap cluster into image
+        # Write FAT table and Allocation Bitmap cluster into image
+        image[fat_offset * bps : fat_offset * bps + len(fat_bytes)] = fat_bytes
         bitmap_off = cluster_to_offset(bitmap_clus)
         image[bitmap_off : bitmap_off + len(bitmap_bytes)] = bitmap_bytes
 
@@ -285,6 +340,7 @@ class SyntheticExFatBuilder:
         is_deleted: bool,
         no_fat_chain: bool,
         corrupt_checksum: bool,
+        valid_data_length: int | None = None,
     ) -> bytearray:
         """Construct an exFAT directory entry set (File, Stream Extension, and Name entries)."""
         # Calculate number of name entries (15 chars per entry)
@@ -308,7 +364,8 @@ class SyntheticExFatBuilder:
         gen_flags = 0x01 | (0x02 if no_fat_chain else 0x00)  # AllocationPossible | NoFatChain
         set_bytes[stream_off + 1] = gen_flags
         set_bytes[stream_off + 3] = name_len
-        struct.pack_into("<Q", set_bytes, stream_off + 8, file_size)  # ValidDataLength
+        vdl = file_size if valid_data_length is None else min(valid_data_length, file_size)
+        struct.pack_into("<Q", set_bytes, stream_off + 8, vdl)  # ValidDataLength
         struct.pack_into("<I", set_bytes, stream_off + 20, first_cluster)
         struct.pack_into("<Q", set_bytes, stream_off + 24, file_size)  # DataLength
 

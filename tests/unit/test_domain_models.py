@@ -25,13 +25,10 @@ class TestCandidateStatus:
         expected = {
             "Metadata recovered",
             "Signature matched",
+            "Structure validated",
             "Preview validated",
             "Partially readable",
             "Truncated",
-            "Corrupted",
-            "Unallocated",
-            "Allocated (active file)",
-            "Overwritten",
             "Unverified",
             "Recovery failed",
         }

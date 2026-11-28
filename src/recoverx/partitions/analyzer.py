@@ -29,6 +29,7 @@ class PartitionAnalyzer:
         scan_lost_volumes_if_empty: bool = True,
         force_lost_volume_scan: bool = False,
         progress_callback: Callable[[int, int], None] | None = None,
+        include_hybrid_mbr_partitions: bool = True,
     ) -> PartitionAnalysisResult:
         """Perform comprehensive partition analysis.
 
@@ -38,7 +39,10 @@ class PartitionAnalyzer:
         3. If GPT is valid (primary or backup), report GPT partitions.
            - If primary is corrupt and backup is intact, report BACKUP_VALID_PRIMARY_CORRUPT
              and use backup partitions!
-        4. If MBR is valid and not protective, report MBR partitions.
+           - If a Hybrid MBR has extra non-overlapping MBR partitions and
+             ``include_hybrid_mbr_partitions`` is True, append them safely.
+        4. If MBR is valid and not purely protective (or is Hybrid MBR with no valid GPT),
+           report MBR partitions.
         5. If partition table is missing/empty/corrupted, or if force_lost_volume_scan=True,
            run the LostVolumeScanner to discover lost/orphaned volumes.
         """
@@ -46,6 +50,7 @@ class PartitionAnalyzer:
         partitions: list[PartitionInfo] = []
         volume_candidates: list[VolumeCandidate] = []
         sector_size = reader.logical_sector_size
+        total_sectors = reader.total_sectors
 
         # 1. Inspect MBR
         mbr_table = MbrParser.parse(reader)
@@ -78,12 +83,47 @@ class PartitionAnalyzer:
             if not disk_sig_or_guid and gpt_table.disk_guid:
                 disk_sig_or_guid = gpt_table.disk_guid
 
-        elif mbr_table is not None and not is_protective_mbr:
+            if mbr_table is not None and mbr_table.is_hybrid and include_hybrid_mbr_partitions:
+                for mbr_part in mbr_table.to_partition_infos(sector_size=sector_size):
+                    m_start = mbr_part.start_sector
+                    m_end = m_start + mbr_part.sector_count - 1
+                    if total_sectors > 0 and (m_start + mbr_part.sector_count > total_sectors):
+                        continue
+                    overlaps_gpt = any(
+                        m_start <= (gp.start_sector + gp.sector_count - 1)
+                        and gp.start_sector <= m_end
+                        for gp in partitions
+                    )
+                    if not overlaps_gpt:
+                        partitions.append(
+                            PartitionInfo(
+                                partition_number=len(partitions) + 1,
+                                start_sector=mbr_part.start_sector,
+                                sector_count=mbr_part.sector_count,
+                                sector_size=mbr_part.sector_size,
+                                partition_type_or_guid=mbr_part.partition_type_or_guid,
+                                name=mbr_part.name,
+                                is_bootable=mbr_part.is_bootable,
+                            )
+                        )
+                        notes.append(
+                            f"Exposed non-overlapping Hybrid MBR partition at sector "
+                            f"{mbr_part.start_sector} ({mbr_part.sector_count} sectors)."
+                        )
+
+        elif mbr_table is not None and (
+            not is_protective_mbr or (mbr_table.is_hybrid and include_hybrid_mbr_partitions)
+        ):
             mbr_parts = mbr_table.to_partition_infos(sector_size=sector_size)
             if mbr_parts:
                 table_type = PartitionTableType.MBR
                 partitions = mbr_parts
                 disk_sig_or_guid = f"0x{mbr_table.disk_signature:08X}"
+                if mbr_table.is_hybrid:
+                    notes.append(
+                        "Using extra primary partitions from Hybrid MBR because "
+                        "GPT is absent/corrupt."
+                    )
             elif mbr_table.disk_signature != 0:
                 table_type = PartitionTableType.MBR
                 disk_sig_or_guid = f"0x{mbr_table.disk_signature:08X}"

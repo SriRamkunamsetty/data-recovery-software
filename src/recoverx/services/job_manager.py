@@ -1,6 +1,7 @@
 """Concurrency and resource locking manager for scan, imaging, and recovery jobs."""
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -46,14 +47,22 @@ class JobManager:
         with self._lock:
             return source_identifier in self._active_sources
 
+    @staticmethod
+    def _normalize_path(path: Path | str) -> Path:
+        """Resolve and case-normalize a destination path consistently across platforms."""
+        return Path(os.path.normcase(str(Path(path).resolve())))
+
+    @classmethod
+    def _paths_conflict(cls, a: Path, b: Path) -> bool:
+        """Return True if two normalized paths are identical or nested."""
+        return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
     def is_destination_active(self, destination_path: Path | str) -> bool:
         """Check if an active job is already writing to this destination path."""
-        norm_dest = str(Path(destination_path).resolve())
+        norm_dest = self._normalize_path(destination_path)
         with self._lock:
             return any(
-                norm_dest == active
-                or norm_dest.startswith(active + "\\")
-                or active.startswith(norm_dest + "\\")
+                self._paths_conflict(norm_dest, Path(active))
                 for active in self._active_destinations
             )
 
@@ -67,9 +76,11 @@ class JobManager:
         cancellation_token: CancellationToken | None = None,
     ) -> CancellationToken:
         """Register a new job and acquire necessary source/destination locks."""
+        norm_dest_path: Path | None = None
         norm_dest: str | None = None
         if destination_path is not None:
-            norm_dest = str(Path(destination_path).resolve())
+            norm_dest_path = self._normalize_path(destination_path)
+            norm_dest = str(norm_dest_path)
 
         with self._lock:
             # 1. Enforce no duplicate jobs on the same source
@@ -80,13 +91,9 @@ class JobManager:
                 )
 
             # 2. Enforce no destination conflicts
-            if norm_dest is not None:
+            if norm_dest_path is not None:
                 for active_dest, existing_job_id in self._active_destinations.items():
-                    if (
-                        norm_dest == active_dest
-                        or norm_dest.startswith(active_dest + "\\")
-                        or active_dest.startswith(norm_dest + "\\")
-                    ):
+                    if self._paths_conflict(norm_dest_path, Path(active_dest)):
                         raise DestinationConflictError(
                             f"Destination '{norm_dest}' conflicts with active job "
                             f"{existing_job_id} targeting '{active_dest}'"

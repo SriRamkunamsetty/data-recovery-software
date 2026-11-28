@@ -1,6 +1,7 @@
 """Generate required Microsoft Store AppX / MSIX asset logos from base icon."""
 
 from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 

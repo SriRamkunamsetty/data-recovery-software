@@ -8,6 +8,7 @@ import time
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.domain.device import DeviceIdentity
 from recoverx.domain.enums import (
+    AllocationState,
     CandidateStatus,
     DeviceTriageStatus,
     JobStatus,
@@ -142,7 +143,12 @@ class JobRepository:
                     progress_fraction, error_message
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    job_type = excluded.job_type,
                     status = excluded.status,
+                    source_identifier = excluded.source_identifier,
+                    destination_path = excluded.destination_path,
+                    created_at = excluded.created_at,
                     started_at = excluded.started_at,
                     completed_at = excluded.completed_at,
                     progress_fraction = excluded.progress_fraction,
@@ -300,6 +306,11 @@ class CandidateRepository:
                 json.dumps([list(ext) for ext in c.data_extents]),
                 c.resident_mft_offset,
                 c.resident_sector_size,
+                c.allocation_state.value,
+                c.status_reason,
+                c.ntfs_compression_unit,
+                c.ntfs_cluster_size,
+                c.ntfs_initialized_size,
             )
             for c in candidates
         ]
@@ -310,15 +321,31 @@ class CandidateRepository:
                     candidate_id, session_id, filename, relative_path,
                     source_offset, size_bytes, extension, status,
                     source_method, sha256_hash, created_at, modified_at, notes,
-                    data_extents_json, resident_mft_offset, resident_sector_size
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    data_extents_json, resident_mft_offset, resident_sector_size,
+                    allocation_state, status_reason,
+                    ntfs_compression_unit, ntfs_cluster_size, ntfs_initialized_size
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(candidate_id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    filename = excluded.filename,
+                    relative_path = excluded.relative_path,
+                    source_offset = excluded.source_offset,
+                    size_bytes = excluded.size_bytes,
+                    extension = excluded.extension,
                     status = excluded.status,
+                    source_method = excluded.source_method,
                     sha256_hash = COALESCE(excluded.sha256_hash, candidates.sha256_hash),
+                    created_at = excluded.created_at,
+                    modified_at = excluded.modified_at,
                     notes = excluded.notes,
                     data_extents_json = excluded.data_extents_json,
                     resident_mft_offset = excluded.resident_mft_offset,
-                    resident_sector_size = excluded.resident_sector_size;
+                    resident_sector_size = excluded.resident_sector_size,
+                    allocation_state = excluded.allocation_state,
+                    status_reason = excluded.status_reason,
+                    ntfs_compression_unit = excluded.ntfs_compression_unit,
+                    ntfs_cluster_size = excluded.ntfs_cluster_size,
+                    ntfs_initialized_size = excluded.ntfs_initialized_size;
                 """,
                 rows,
             )
@@ -330,7 +357,9 @@ class CandidateRepository:
             SELECT candidate_id, filename, relative_path, source_offset,
                    size_bytes, extension, status, source_method, sha256_hash,
                    created_at, modified_at, notes,
-                   data_extents_json, resident_mft_offset, resident_sector_size
+                   data_extents_json, resident_mft_offset, resident_sector_size,
+                   allocation_state, status_reason,
+                   ntfs_compression_unit, ntfs_cluster_size, ntfs_initialized_size
             FROM candidates WHERE session_id = ? ORDER BY source_offset ASC;
             """,
             (session_id,),
@@ -349,12 +378,19 @@ class CandidateRepository:
                 created_at=r["created_at"],
                 modified_at=r["modified_at"],
                 notes=r["notes"],
+                allocation_state=AllocationState(
+                    r["allocation_state"] or AllocationState.UNKNOWN.value
+                ),
+                status_reason=r["status_reason"] or "",
                 data_extents=tuple(
                     (int(pair[0]), int(pair[1]))
                     for pair in json.loads(r["data_extents_json"] or "[]")
                 ),
                 resident_mft_offset=r["resident_mft_offset"],
                 resident_sector_size=r["resident_sector_size"] or 512,
+                ntfs_compression_unit=r["ntfs_compression_unit"] or 0,
+                ntfs_cluster_size=r["ntfs_cluster_size"] or 0,
+                ntfs_initialized_size=r["ntfs_initialized_size"],
             )
             for r in cursor.fetchall()
         ]
@@ -398,11 +434,12 @@ class PartitionRepository:
         """Persist a list of discovered partitions."""
         rows = [
             (
-                f"{session_id}_{p.partition_number}_{p.start_sector}",
+                f"{session_id}_{int(is_lost_volume)}_{p.partition_number}_{p.start_sector}",
                 session_id,
                 p.partition_number,
                 p.start_sector,
                 p.sector_count,
+                p.sector_size,
                 p.partition_type_or_guid or "Unknown",
                 1 if p.is_bootable else 0,
                 1 if is_lost_volume else 0,
@@ -415,12 +452,18 @@ class PartitionRepository:
                 """
                 INSERT INTO partitions (
                     partition_id, session_id, partition_index, start_sector,
-                    sector_count, filesystem_type, is_active, is_lost_volume,
-                    description
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sector_count, sector_size, filesystem_type, is_active,
+                    is_lost_volume, description
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(partition_id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    partition_index = excluded.partition_index,
+                    start_sector = excluded.start_sector,
+                    sector_count = excluded.sector_count,
+                    sector_size = excluded.sector_size,
                     filesystem_type = excluded.filesystem_type,
                     is_active = excluded.is_active,
+                    is_lost_volume = excluded.is_lost_volume,
                     description = excluded.description;
                 """,
                 rows,
@@ -430,8 +473,8 @@ class PartitionRepository:
         """Retrieve all partitions for a session."""
         cursor = self.conn.execute(
             """
-            SELECT partition_index, start_sector, sector_count, filesystem_type,
-                   is_active, description
+            SELECT partition_index, start_sector, sector_count, sector_size,
+                   filesystem_type, is_active, description
             FROM partitions WHERE session_id = ? ORDER BY start_sector ASC;
             """,
             (session_id,),
@@ -441,6 +484,7 @@ class PartitionRepository:
                 partition_number=r["partition_index"],
                 start_sector=r["start_sector"],
                 sector_count=r["sector_count"],
+                sector_size=r["sector_size"] or 512,
                 partition_type_or_guid=r["filesystem_type"],
                 name=r["description"],
                 is_bootable=bool(r["is_active"]),

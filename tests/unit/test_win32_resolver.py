@@ -7,7 +7,10 @@ import pytest
 
 from recoverx.domain.device import DeviceIdentity, StorageDevice
 from recoverx.domain.enums import DeviceTriageStatus
-from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
+from recoverx.infrastructure.storage.base import (
+    FixedDiskConfirmationRequiredError,
+    ReadOnlyBlockDevice,
+)
 from recoverx.infrastructure.storage.resolver import (
     AmbiguousSeparationError,
     DestinationOnSourceError,
@@ -70,6 +73,7 @@ class DummyBlockDevice(ReadOnlyBlockDevice):
         pass
 
 
+@pytest.mark.windows_only
 def test_windows_resolver_resolve_path() -> None:
     """Test resolving drive letter paths to volume serial and physical disk number."""
     resolver = WindowsVolumeIdentityResolver()
@@ -85,6 +89,7 @@ def test_windows_resolver_resolve_path() -> None:
         assert ident.mount_point == "C:\\"
 
 
+@pytest.mark.windows_only
 def test_windows_resolver_unc_path_ambiguity() -> None:
     """Test UNC or non-drive paths raise AmbiguousSeparationError on Windows."""
     resolver = WindowsVolumeIdentityResolver()
@@ -95,6 +100,7 @@ def test_windows_resolver_unc_path_ambiguity() -> None:
         resolver.resolve_path(r"\\network_nas\backups")
 
 
+@pytest.mark.windows_only
 def test_windows_resolver_device_resolution_and_separation_enforcement() -> None:
     """Rules 2 & 3 of CLAUDE.md: source and destination cannot share same disk or volume."""
     resolver = WindowsVolumeIdentityResolver()
@@ -138,6 +144,7 @@ def test_windows_resolver_device_resolution_and_separation_enforcement() -> None
         resolver.verify_separation(source_usb, Path(r"C:\recovered"))
 
 
+@pytest.mark.windows_only
 def test_windows_resolver_disk_image_host_separation() -> None:
     """If source is an image on C:, destination on C: must be rejected (Rule 2)."""
     resolver = WindowsVolumeIdentityResolver()
@@ -168,3 +175,62 @@ def test_windows_resolver_disk_image_host_separation() -> None:
         pytest.raises(DestinationOnSourceError),
     ):
         resolver.verify_separation(source_img, Path(r"C:\recovered"))
+
+
+def test_windows_resolver_refuses_when_volume_serial_unavailable() -> None:
+    """Missing volume serial raises AmbiguousSeparationError instead of synthetic VOL-X:."""
+    resolver = WindowsVolumeIdentityResolver()
+    with (
+        patch("sys.platform", "win32"),
+        patch.object(resolver, "_get_volume_serial", return_value=""),
+        patch.object(resolver, "_get_physical_disks_for_drive", return_value=(0,)),
+        pytest.raises(AmbiguousSeparationError, match="volume serial"),
+    ):
+        resolver.resolve_path(r"C:\recoverx_output\data")
+
+
+def test_windows_resolver_image_host_error_raises_ambiguous_separation() -> None:
+    """Errors resolving an image's host volume must raise AmbiguousSeparationError."""
+    resolver = WindowsVolumeIdentityResolver()
+    unc_img = DummyBlockDevice(r"\\nas\share\disk.img", physical_disk_number=None)
+    with (
+        patch("sys.platform", "win32"),
+        pytest.raises(AmbiguousSeparationError),
+    ):
+        resolver.resolve_device(unc_img)
+
+
+def test_windows_resolver_spanned_volume_tracks_all_physical_disks() -> None:
+    """Spanned destination volume sharing any physical disk with source is refused."""
+    resolver = WindowsVolumeIdentityResolver()
+    source_disk2 = DummyBlockDevice(
+        r"\\.\PhysicalDrive2", physical_disk_number=2, volume_id="VOL-SRC-2"
+    )
+    with (
+        patch("sys.platform", "win32"),
+        patch.object(resolver, "_get_volume_serial", return_value="VOL-SERIAL-AABBCCDD"),
+        patch.object(resolver, "_get_physical_disks_for_drive", return_value=(1, 2)),
+        pytest.raises(DestinationOnSourceError, match="Disk 2"),
+    ):
+        resolver.verify_separation(source_disk2, Path(r"D:\spanned_output"))
+
+
+def test_windows_resolver_normalizes_nt_pagefile_paths() -> None:
+    """NT object namespace prefixes like \\??\\D:\\pagefile.sys are normalized to drive D:."""
+    resolver = WindowsVolumeIdentityResolver()
+    assert resolver._extract_drive_from_path(r"\??\D:\pagefile.sys 0 0") == "D:"
+    assert resolver._extract_drive_from_path(r"\\?\E:\pagefile.sys") == "E:"
+    assert resolver._extract_drive_from_path(r"?\pagefile.sys") is None
+
+
+def test_validate_source_disk_safety_requires_confirmation_for_unknown_removability() -> None:
+    """Unknown removability (is_removable=None) requires explicit allow_fixed=True."""
+    resolver = WindowsVolumeIdentityResolver()
+    with (
+        patch.object(resolver, "get_protected_disk_numbers", return_value={0}),
+        pytest.raises(FixedDiskConfirmationRequiredError, match="unknown removability"),
+    ):
+        resolver.validate_source_disk_safety(disk_number=1, is_removable=None, allow_fixed=False)
+
+    with patch.object(resolver, "get_protected_disk_numbers", return_value={0}):
+        resolver.validate_source_disk_safety(disk_number=1, is_removable=None, allow_fixed=True)

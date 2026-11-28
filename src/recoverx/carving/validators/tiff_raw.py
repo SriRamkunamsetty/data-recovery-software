@@ -3,6 +3,7 @@
 import struct
 
 from recoverx.carving.validators.base import FormatValidator, ValidationResult
+from recoverx.config import AppConfig
 from recoverx.domain.enums import CandidateStatus
 from recoverx.infrastructure.storage.base import DeviceReadError, ReadOnlyBlockDevice
 
@@ -20,6 +21,7 @@ TIFF_TYPE_SIZES = {
     10: 8,  # SRATIONAL
     11: 4,  # FLOAT
     12: 8,  # DOUBLE
+    13: 4,  # IFD (TIFF-EP / DNG SubIFDs)
 }
 
 
@@ -119,15 +121,23 @@ class TiffRawValidator(FormatValidator):
             )
 
         limit_offset = min(device.size_bytes, header_offset + max_search_bytes)
+        max_array_bytes = min(max_search_bytes, AppConfig().max_declared_file_size_bytes)
         max_extent = max(16, first_ifd_offset)
-        next_ifd = first_ifd_offset
+        ifd_queue: list[int] = [first_ifd_offset]
+        seen_ifds: set[int] = set()
         ifds_walked = 0
+        max_ifds = 64
         detected_make = ""
+        is_dng = False
 
-        # Walk up to 10 IFD chains
-        while next_ifd > 0 and ifds_walked < 10:
-            ifds_walked += 1
-            ifd_abs = header_offset + next_ifd
+        # Walk IFD chains and SubIFDs
+        while ifd_queue and ifds_walked < max_ifds:
+            curr_ifd = ifd_queue.pop(0)
+            if curr_ifd <= 0 or curr_ifd in seen_ifds:
+                continue
+            seen_ifds.add(curr_ifd)
+
+            ifd_abs = header_offset + curr_ifd
             if ifd_abs + 2 > limit_offset:
                 break
 
@@ -141,21 +151,24 @@ class TiffRawValidator(FormatValidator):
 
             num_entries = struct.unpack(f"{endian}H", count_bytes)[0]
             if num_entries == 0 or num_entries > 4096:
-                break
+                continue
 
             ifd_size = 2 + (num_entries * 12) + 4
             if ifd_abs + ifd_size > limit_offset:
-                max_extent = max(max_extent, next_ifd + ifd_size)
-                break
+                max_extent = max(max_extent, curr_ifd + ifd_size)
+                continue
 
             try:
                 entries_data = device.read_at(ifd_abs + 2, num_entries * 12)
             except DeviceReadError:
-                break
+                continue
 
-            max_extent = max(max_extent, next_ifd + ifd_size)
+            ifds_walked += 1
+            max_extent = max(max_extent, curr_ifd + ifd_size)
             strip_offsets: list[int] = []
             strip_counts: list[int] = []
+            jpeg_interchange_off: int | None = None
+            jpeg_interchange_len: int | None = None
 
             # Parse entries
             for i in range(num_entries):
@@ -168,62 +181,126 @@ class TiffRawValidator(FormatValidator):
                 if data_size > 4 and val_offset < max_search_bytes:
                     max_extent = max(max_extent, val_offset + data_size)
 
-                    # Tag 0x010F = Make (camera manufacturer)
-                    if tag == 0x010F and count < 64:
+                # Tag 0xC612 = DNGVersion
+                if tag == 0xC612:
+                    is_dng = True
+
+                # Tag 0x010F = Make (camera manufacturer)
+                if tag == 0x010F and count < 64:
+                    if data_size <= 4:
+                        detected_make = (
+                            val_or_offset[:count].decode("ascii", errors="ignore").upper()
+                        )
+                    elif header_offset + val_offset < limit_offset:
                         try:
-                            make_bytes = device.read_at(header_offset + val_offset, min(count, 32))
+                            to_read = min(count, 32, limit_offset - (header_offset + val_offset))
+                            make_bytes = device.read_at(header_offset + val_offset, to_read)
                             detected_make = make_bytes.decode("ascii", errors="ignore").upper()
-                        except Exception:
+                        except DeviceReadError:
                             pass
+
+                # SubIFDs (0x014A)
+                if tag == 0x014A:
+                    sub_offsets = self._read_uint_array(
+                        device,
+                        header_offset,
+                        endian,
+                        field_type,
+                        count,
+                        val_or_offset,
+                        limit_offset,
+                        max_array_bytes,
+                    )
+                    for sub_off in sub_offsets:
+                        if 8 <= sub_off < max_search_bytes and sub_off not in seen_ifds:
+                            ifd_queue.append(sub_off)
 
                 # StripOffsets (0x0111) or TileOffsets (0x0144)
-                if tag in (0x0111, 0x0144):
-                    if count == 1 and val_offset < max_search_bytes:
-                        strip_offsets.append(val_offset)
-                    elif count > 1 and val_offset < max_search_bytes:
-                        try:
-                            offs_raw = device.read_at(
-                                header_offset + val_offset, min(count * 4, 1024)
-                            )
-                            for idx in range(0, len(offs_raw), 4):
-                                if idx + 4 <= len(offs_raw):
-                                    strip_offsets.append(
-                                        struct.unpack(f"{endian}I", offs_raw[idx : idx + 4])[0]
-                                    )
-                        except Exception:
-                            pass
+                elif tag in (0x0111, 0x0144):
+                    strip_offsets.extend(
+                        self._read_uint_array(
+                            device,
+                            header_offset,
+                            endian,
+                            field_type,
+                            count,
+                            val_or_offset,
+                            limit_offset,
+                            max_array_bytes,
+                        )
+                    )
 
                 # StripByteCounts (0x0117) or TileByteCounts (0x0145)
-                if tag in (0x0117, 0x0145):
-                    if count == 1 and val_offset < max_search_bytes:
-                        strip_counts.append(val_offset)
-                    elif count > 1 and val_offset < max_search_bytes:
-                        try:
-                            cnts_raw = device.read_at(
-                                header_offset + val_offset, min(count * 4, 1024)
-                            )
-                            for idx in range(0, len(cnts_raw), 4):
-                                if idx + 4 <= len(cnts_raw):
-                                    strip_counts.append(
-                                        struct.unpack(f"{endian}I", cnts_raw[idx : idx + 4])[0]
-                                    )
-                        except Exception:
-                            pass
+                elif tag in (0x0117, 0x0145):
+                    strip_counts.extend(
+                        self._read_uint_array(
+                            device,
+                            header_offset,
+                            endian,
+                            field_type,
+                            count,
+                            val_or_offset,
+                            limit_offset,
+                            max_array_bytes,
+                        )
+                    )
+
+                # JPEGInterchangeFormat (0x0201) & JPEGInterchangeFormatLength (0x0202)
+                elif tag == 0x0201:
+                    vals = self._read_uint_array(
+                        device,
+                        header_offset,
+                        endian,
+                        field_type,
+                        count,
+                        val_or_offset,
+                        limit_offset,
+                        max_array_bytes,
+                    )
+                    if vals:
+                        jpeg_interchange_off = vals[0]
+                elif tag == 0x0202:
+                    vals = self._read_uint_array(
+                        device,
+                        header_offset,
+                        endian,
+                        field_type,
+                        count,
+                        val_or_offset,
+                        limit_offset,
+                        max_array_bytes,
+                    )
+                    if vals:
+                        jpeg_interchange_len = vals[0]
 
             for s_off, s_cnt in zip(strip_offsets, strip_counts, strict=False):
-                if s_off + s_cnt < max_search_bytes:
+                if s_off + s_cnt <= max_search_bytes:
                     max_extent = max(max_extent, s_off + s_cnt)
+
+            if (
+                jpeg_interchange_off is not None
+                and jpeg_interchange_len is not None
+                and jpeg_interchange_off + jpeg_interchange_len <= max_search_bytes
+            ):
+                max_extent = max(max_extent, jpeg_interchange_off + jpeg_interchange_len)
 
             # Read next IFD offset
             try:
                 next_ifd_bytes = device.read_at(ifd_abs + 2 + num_entries * 12, 4)
-                next_ifd = struct.unpack(f"{endian}I", next_ifd_bytes)[0]
-            except Exception:
-                break
+                if len(next_ifd_bytes) == 4:
+                    next_ifd = struct.unpack(f"{endian}I", next_ifd_bytes)[0]
+                    if 8 <= next_ifd < max_search_bytes and next_ifd not in seen_ifds:
+                        ifd_queue.append(next_ifd)
+            except DeviceReadError:
+                pass
 
         # Classify extension
         extension = "tif"
-        if is_cr2 or "CANON" in detected_make:
+        if is_cr2:
+            extension = "cr2"
+        elif is_dng:
+            extension = "dng"
+        elif "CANON" in detected_make:
             extension = "cr2"
         elif "NIKON" in detected_make:
             extension = "nef"
@@ -236,7 +313,7 @@ class TiffRawValidator(FormatValidator):
 
         if ifds_walked > 0 and header_offset + total_size <= device.size_bytes:
             return ValidationResult(
-                status=CandidateStatus.PREVIEW_VALIDATED,
+                status=CandidateStatus.STRUCTURE_VALIDATED,
                 size_bytes=total_size,
                 extension=extension,
                 notes=f"Valid TIFF/RAW ({ifds_walked} IFDs, {extension.upper()}, {total_size} B)",
@@ -256,3 +333,50 @@ class TiffRawValidator(FormatValidator):
             extension=extension,
             notes="TIFF signature matched without verified IFD",
         )
+
+    def _read_uint_array(
+        self,
+        device: ReadOnlyBlockDevice,
+        header_offset: int,
+        endian: str,
+        field_type: int,
+        count: int,
+        val_or_offset: bytes,
+        limit_offset: int,
+        max_array_bytes: int,
+    ) -> list[int]:
+        """Read unsigned integer array (BYTE/SHORT/LONG/IFD) inline or out-of-line."""
+        if count <= 0:
+            return []
+        if field_type == 3:
+            elem_size = 2
+            code = "H"
+        elif field_type in (1, 6, 7):
+            elem_size = 1
+            code = "B"
+        else:
+            elem_size = 4
+            code = "I"
+
+        total_bytes = count * elem_size
+        if total_bytes <= 4:
+            return list(struct.unpack(f"{endian}{count}{code}", val_or_offset[:total_bytes]))
+
+        val_offset = struct.unpack(f"{endian}I", val_or_offset)[0]
+        abs_off = header_offset + val_offset
+        if val_offset < 8 or abs_off >= limit_offset:
+            return []
+
+        to_read = min(total_bytes, max_array_bytes, limit_offset - abs_off)
+        if to_read < elem_size:
+            return []
+
+        try:
+            raw = device.read_at(abs_off, to_read)
+        except DeviceReadError:
+            return []
+
+        n_items = len(raw) // elem_size
+        if n_items <= 0:
+            return []
+        return list(struct.unpack(f"{endian}{n_items}{code}", raw[: n_items * elem_size]))

@@ -1,12 +1,15 @@
 """Windows native volume and physical disk identity resolver enforcing strict separation."""
 
-import ctypes
 import logging
+import os
 import sys
-from ctypes import wintypes
 from pathlib import Path
 
-from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
+from recoverx.infrastructure.storage.base import (
+    FixedDiskConfirmationRequiredError,
+    ReadOnlyBlockDevice,
+    SystemSourceRefusedError,
+)
 from recoverx.infrastructure.storage.resolver import (
     AmbiguousSeparationError,
     VolumeIdentity,
@@ -16,6 +19,10 @@ from recoverx.infrastructure.storage.win32.api import (
     win32_close_handle,
     win32_create_file,
     win32_device_io_control,
+    win32_get_system_directory,
+    win32_get_volume_disk_extents,
+    win32_get_volume_information,
+    win32_get_windows_directory,
 )
 from recoverx.infrastructure.storage.win32.constants import (
     FILE_ATTRIBUTE_NORMAL,
@@ -24,10 +31,8 @@ from recoverx.infrastructure.storage.win32.constants import (
     GENERIC_READ,
     INVALID_HANDLE_VALUE,
     IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
     OPEN_EXISTING,
     STORAGE_DEVICE_NUMBER,
-    VOLUME_DISK_EXTENTS,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,13 +70,25 @@ class WindowsVolumeIdentityResolver(VolumeIdentityResolver):
             )
 
         vol_guid = self._get_volume_serial(f"{drive_letter}\\")
-        disk_number = self._get_physical_disk_for_drive(drive_letter)
+        if not vol_guid:
+            raise AmbiguousSeparationError(
+                f"Cannot determine volume serial for '{drive_letter}\\' (path '{path_str}'). "
+                "Cannot establish volume identity with confidence."
+            )
+
+        if "_get_physical_disk_for_drive" in self.__dict__:
+            legacy_disk = self._get_physical_disk_for_drive(drive_letter)
+            disk_numbers: tuple[int, ...] = (legacy_disk,) if legacy_disk is not None else ()
+        else:
+            disk_numbers = self._get_physical_disks_for_drive(drive_letter)
+        disk_number = disk_numbers[0] if disk_numbers else None
 
         return VolumeIdentity(
-            volume_id=vol_guid or f"VOL-{drive_letter}",
+            volume_id=vol_guid,
             physical_disk_number=disk_number,
             device_path=path_str,
             mount_point=f"{drive_letter}\\",
+            physical_disk_numbers=disk_numbers,
         )
 
     def resolve_device(self, device: ReadOnlyBlockDevice) -> VolumeIdentity:
@@ -100,18 +117,23 @@ class WindowsVolumeIdentityResolver(VolumeIdentityResolver):
 
         # 3. If device is an image file on disk, resolve the host drive path
         source_path = device.device_info.source_path
-        if source_path and not source_path.startswith("\\\\.\\PhysicalDrive"):
+        if source_path and not source_path.startswith("\\\\.\\"):
             # The source is a file on a mounted volume (e.g., C:\images\test.raw)
             try:
                 host_vol = self.resolve_path(source_path)
-                return VolumeIdentity(
-                    volume_id=f"IMG-{host_vol.volume_id}",
-                    physical_disk_number=host_vol.physical_disk_number,
-                    device_path=source_path,
-                    mount_point=host_vol.mount_point,
-                )
-            except Exception:
-                pass
+            except AmbiguousSeparationError:
+                raise
+            except Exception as exc:
+                raise AmbiguousSeparationError(
+                    f"Cannot resolve host volume for disk image '{source_path}': {exc}"
+                ) from exc
+            return VolumeIdentity(
+                volume_id=f"IMG-{host_vol.volume_id}",
+                physical_disk_number=host_vol.physical_disk_number,
+                device_path=source_path,
+                mount_point=host_vol.mount_point,
+                physical_disk_numbers=host_vol.physical_disk_numbers,
+            )
 
         ident_str = device.identity.disk_identifier or source_path or f"DISK-{disk_num}"
         return VolumeIdentity(
@@ -120,8 +142,8 @@ class WindowsVolumeIdentityResolver(VolumeIdentityResolver):
             device_path=source_path,
         )
 
-    def _get_physical_disk_for_drive(self, drive_letter: str) -> int | None:
-        r"""Query IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS on \\.\X:."""
+    def _get_physical_disks_for_drive(self, drive_letter: str) -> tuple[int, ...]:
+        r"""Query all backing physical disk numbers via IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS."""
         vol_device_path = f"\\\\.\\{drive_letter}"
         handle = INVALID_HANDLE_VALUE
         try:
@@ -132,39 +154,104 @@ class WindowsVolumeIdentityResolver(VolumeIdentityResolver):
                 creation_disposition=OPEN_EXISTING,
                 flags_and_attributes=FILE_ATTRIBUTE_NORMAL,
             )
-            extents = VOLUME_DISK_EXTENTS()
-            win32_device_io_control(
-                handle,
-                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                out_buffer=extents,
-            )
-            if extents.NumberOfDiskExtents > 0:
-                return int(extents.Extents[0].DiskNumber)
+            return win32_get_volume_disk_extents(handle)
         except Exception as exc:
             logger.debug("Failed to query extents for %s: %s", drive_letter, exc)
+            return ()
         finally:
             if handle != INVALID_HANDLE_VALUE:
                 win32_close_handle(handle)
 
-        return None
+    def _get_physical_disk_for_drive(self, drive_letter: str) -> int | None:
+        r"""Query primary backing physical disk number on \\.\X:."""
+        disks = self._get_physical_disks_for_drive(drive_letter)
+        return disks[0] if disks else None
 
     def _get_volume_serial(self, root_path: str) -> str:
-        """Call GetVolumeInformationW to retrieve 32-bit volume serial number."""
+        """Call configured GetVolumeInformationW to retrieve 32-bit volume serial number."""
         try:
-            kernel32 = ctypes.windll.kernel32
-            serial_num = wintypes.DWORD(0)
-            success = kernel32.GetVolumeInformationW(
-                wintypes.LPCWSTR(root_path),
-                None,
-                0,
-                ctypes.byref(serial_num),
-                None,
-                None,
-                None,
-                0,
-            )
-            if success:
-                return f"VOL-SERIAL-{serial_num.value:08X}"
+            serial_id, _ = win32_get_volume_information(root_path)
+            return serial_id
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _extract_drive_from_path(raw_path: str) -> str | None:
+        """Extract normalized 'X:' drive from Windows or NT object paths (e.g. \\??\\X:\\...)."""
+        cleaned = raw_path.strip()
+        for prefix in ("\\??\\", "\\\\?\\"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :]
+                break
+        if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+            return cleaned[:2].upper()
+        return None
+
+    def get_protected_disk_numbers(self) -> set[int]:
+        """Identify physical disk numbers backing Windows OS, boot, and active page-file volumes."""
+        protected: set[int] = set()
+        if sys.platform != "win32":
+            return protected
+
+        candidate_drives: set[str] = set()
+        for env_key in ("SystemDrive", "SystemRoot", "windir"):
+            drive = self._extract_drive_from_path(os.environ.get(env_key, ""))
+            if drive:
+                candidate_drives.add(drive)
+
+        # Query Windows and System32 directories via configured Win32 helpers
+        for dir_query in (win32_get_windows_directory, win32_get_system_directory):
+            try:
+                drive = self._extract_drive_from_path(dir_query())
+                if drive:
+                    candidate_drives.add(drive)
+            except Exception:
+                pass
+
+        # Query registry PagingFiles and ExistingPageFiles (handles \??\X:\pagefile.sys)
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+            ) as key:
+                for value_name in ("PagingFiles", "ExistingPageFiles"):
+                    try:
+                        paging_val, _ = winreg.QueryValueEx(key, value_name)
+                    except OSError:
+                        continue
+                    for item in paging_val:
+                        drive = self._extract_drive_from_path(str(item))
+                        if drive:
+                            candidate_drives.add(drive)
         except Exception:
             pass
-        return ""
+
+        for drive in candidate_drives:
+            protected.update(self._get_physical_disks_for_drive(drive))
+
+        return protected
+
+    def validate_source_disk_safety(
+        self,
+        disk_number: int | None,
+        is_removable: bool | None,
+        allow_fixed: bool = False,
+    ) -> None:
+        """Refuse Windows system/boot/pagefile disks always, and fixed/unknown unless confirmed."""
+        if disk_number is not None and disk_number in self.get_protected_disk_numbers():
+            raise SystemSourceRefusedError(
+                f"Refusing PhysicalDrive{disk_number}: it hosts the active Windows system, "
+                "boot volume, or page file."
+            )
+        if (is_removable is False or is_removable is None) and not allow_fixed:
+            reason = (
+                "is a fixed (non-removable) disk"
+                if is_removable is False
+                else "has unknown removability"
+            )
+            raise FixedDiskConfirmationRequiredError(
+                f"PhysicalDrive{disk_number if disk_number is not None else '?'} {reason}. "
+                "Explicit confirmation is required to open fixed or unverified disks."
+            )

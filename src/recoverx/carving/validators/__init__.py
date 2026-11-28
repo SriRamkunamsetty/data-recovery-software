@@ -9,6 +9,7 @@ from recoverx.carving.validators.mp3 import Mp3Validator
 from recoverx.carving.validators.pdf import PdfValidator
 from recoverx.carving.validators.png import PngValidator
 from recoverx.carving.validators.riff import RiffValidator
+from recoverx.carving.validators.sevenzip import SevenZipValidator
 from recoverx.carving.validators.sqlite import SqliteValidator
 from recoverx.carving.validators.tiff_raw import TiffRawValidator
 from recoverx.carving.validators.zip_ooxml import ZipValidator
@@ -23,6 +24,7 @@ __all__ = [
     "PdfValidator",
     "PngValidator",
     "RiffValidator",
+    "SevenZipValidator",
     "SqliteValidator",
     "TiffRawValidator",
     "ValidationResult",

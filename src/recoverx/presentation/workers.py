@@ -1,6 +1,7 @@
-"""Background execution worker threads for non-blocking UI scans and recoveries."""
+"""Background execution worker threads for non-blocking UI scans, imaging, and recoveries."""
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -8,10 +9,12 @@ from PySide6.QtCore import QThread, Signal
 
 from recoverx.config import CollisionPolicy
 from recoverx.domain.candidate import RecoveryCandidate
+from recoverx.domain.imaging import ImagingConfig, ImagingProgress
 from recoverx.domain.recovery import RecoveryResult
 from recoverx.domain.scan import ScanProgress
 from recoverx.domain.session import CancellationToken, ScanCancelledError
 from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
+from recoverx.services.disk_imaging_service import DiskImagingService, ImagingCancelledError
 from recoverx.services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,8 @@ class ScanWorker(QThread):
         device: ReadOnlyBlockDevice,
         enable_carving: bool = False,
         scan_lost_volumes: bool = True,
+        workers: int = 1,
+        enable_fragment_reassembly: bool = False,
         parent: Any = None,
     ) -> None:
         super().__init__(parent)
@@ -45,6 +50,8 @@ class ScanWorker(QThread):
         self.device = device
         self.enable_carving = enable_carving
         self.scan_lost_volumes = scan_lost_volumes
+        self.workers = max(1, int(workers))
+        self.enable_fragment_reassembly = enable_fragment_reassembly
         self._cancellation_token = CancellationToken()
 
     def cancel(self) -> None:
@@ -66,6 +73,8 @@ class ScanWorker(QThread):
                 scan_lost_volumes=self.scan_lost_volumes,
                 progress_callback=progress_callback,
                 cancellation_token=self._cancellation_token,
+                workers=self.workers,
+                enable_fragment_reassembly=self.enable_fragment_reassembly,
             )
 
             self.scan_completed.emit(result)
@@ -78,11 +87,65 @@ class ScanWorker(QThread):
             self.scan_failed.emit(str(exc))
 
 
+class ImagingWorker(QThread):
+    """Background worker thread executing multi-pass forensic disk imaging."""
+
+    progress_updated = Signal(object)  # ImagingProgress
+    completed = Signal(object)  # ImagingResult
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(
+        self,
+        imaging_service: DiskImagingService,
+        source_device: ReadOnlyBlockDevice,
+        destination_image_path: Path | str,
+        config: ImagingConfig | None = None,
+        resume: bool = False,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.imaging_service = imaging_service
+        self.source_device = source_device
+        self.destination_image_path = Path(destination_image_path)
+        self.config = config
+        self.resume = resume
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation of the imaging job."""
+        logger.info("Signaling cancellation to ImagingWorker for %s", self.destination_image_path)
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        """Execute multi-pass disk acquisition on the worker thread."""
+        try:
+
+            def progress_callback(progress: ImagingProgress) -> None:
+                self.progress_updated.emit(progress)
+
+            result = self.imaging_service.acquire_image(
+                source_device=self.source_device,
+                destination_image_path=self.destination_image_path,
+                config=self.config,
+                resume=self.resume,
+                progress_callback=progress_callback,
+                should_cancel=self._cancel_event.is_set,
+            )
+            self.completed.emit(result)
+        except ImagingCancelledError:
+            logger.info("ImagingWorker cancelled cleanly for %s", self.destination_image_path)
+            self.cancelled.emit()
+        except Exception as exc:
+            logger.exception("ImagingWorker failed with error: %s", exc)
+            self.failed.emit(str(exc))
+
+
 class RecoveryWorker(QThread):
     """Background worker thread executing safe file recovery without blocking the UI."""
 
     progress_updated = Signal(int, int, str)  # current, total, filename
-    recovery_completed = Signal(list)  # list of RecoveryResult
+    recovery_completed = Signal(list)  # list[RecoveryResult]
     recovery_failed = Signal(str)  # error message
 
     def __init__(
@@ -102,6 +165,7 @@ class RecoveryWorker(QThread):
         self.candidate_ids = candidate_ids
         self.destination_dir = destination_dir
         self.collision_policy = collision_policy
+        self.results: list[RecoveryResult] = []
 
     def run(self) -> None:
         """Extract candidates in background thread."""
@@ -123,7 +187,8 @@ class RecoveryWorker(QThread):
                 collision_policy=self.collision_policy,
                 progress_callback=progress_callback,
             )
-            self.recovery_completed.emit(results)
+            self.results = list(results)
+            self.recovery_completed.emit(self.results)
         except Exception as exc:
             logger.exception("RecoveryWorker failed with error: %s", exc)
             self.recovery_failed.emit(str(exc))

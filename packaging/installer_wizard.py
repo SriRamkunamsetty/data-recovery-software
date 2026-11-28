@@ -9,17 +9,14 @@ A modern, standalone Windows installer providing standard application setup:
 """
 
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
-import time
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPaintEvent
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,6 +33,48 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+_VERSION = "1.0.0"
+
+_SHORTCUT_PS_SCRIPT = r"""
+$WshShell = New-Object -ComObject WScript.Shell
+$exePath = $env:RECOVERX_EXE
+$targetFolder = $env:RECOVERX_DIR
+$iconPath = $env:RECOVERX_ICON
+
+if ($env:RECOVERX_DESKTOP -eq '1') {
+    $desktopPaths = @(
+        (Join-Path $env:USERPROFILE 'OneDrive\Desktop'),
+        (Join-Path $env:USERPROFILE 'Desktop')
+    )
+    foreach ($dp in $desktopPaths) {
+        if (Test-Path -LiteralPath $dp) {
+            $scPath = Join-Path $dp 'RecoverX.lnk'
+            $sc = $WshShell.CreateShortcut($scPath)
+            $sc.TargetPath = $exePath
+            $sc.Arguments = 'gui'
+            $sc.WorkingDirectory = $targetFolder
+            $sc.IconLocation = "$iconPath,0"
+            $sc.Description = 'RecoverX - Forensic Removable Storage Data Recovery'
+            $sc.Save()
+        }
+    }
+}
+
+if ($env:RECOVERX_STARTMENU -eq '1') {
+    $smPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RecoverX'
+    if (!(Test-Path -LiteralPath $smPath)) {
+        New-Item -ItemType Directory -Path $smPath -Force | Out-Null
+    }
+    $sc = $WshShell.CreateShortcut((Join-Path $smPath 'RecoverX.lnk'))
+    $sc.TargetPath = $exePath
+    $sc.Arguments = 'gui'
+    $sc.WorkingDirectory = $targetFolder
+    $sc.IconLocation = "$iconPath,0"
+    $sc.Description = 'RecoverX - Forensic Removable Storage Data Recovery'
+    $sc.Save()
+}
+"""
+
 
 def get_default_install_dir() -> Path:
     """Return standard user-level application directory (no UAC prompt required)."""
@@ -48,9 +87,9 @@ def get_default_install_dir() -> Path:
 def get_payload_path() -> Path:
     """Locate the bundled payload zip archive."""
     # PyInstaller temp folder
-    if hasattr(sys, "_MEIPASS"):
-        meipass = Path(getattr(sys, "_MEIPASS"))
-        bundled = meipass / "payload.zip"
+    meipass_val = getattr(sys, "_MEIPASS", None)
+    if meipass_val:
+        bundled = Path(str(meipass_val)) / "payload.zip"
         if bundled.exists():
             return bundled
 
@@ -59,7 +98,9 @@ def get_payload_path() -> Path:
     if local_payload.exists():
         return local_payload
 
-    dist_zip = Path(__file__).resolve().parent.parent / "dist" / "RecoverX-v0.1.0-Windows-x64.zip"
+    dist_zip = (
+        Path(__file__).resolve().parent.parent / "dist" / f"RecoverX-v{_VERSION}-Windows-x64.zip"
+    )
     if dist_zip.exists():
         return dist_zip
 
@@ -135,59 +176,48 @@ class ExtractionWorker(QThread):
             if nested_icon:
                 icon_path = nested_icon[0]
 
-        ps_script = f"""
-$WshShell = New-Object -ComObject WScript.Shell
+        if os.name == "nt":
+            import winreg
 
-# 1. Desktop Shortcut
-if ({' $true ' if self.create_desktop else ' $false '}) {{
-    $desktopPaths = @(
-        "$env:USERPROFILE\\OneDrive\\Desktop",
-        "$env:USERPROFILE\\Desktop"
-    )
-    foreach ($dp in $desktopPaths) {{
-        if (Test-Path $dp) {{
-            $scPath = Join-Path $dp 'RecoverX.lnk'
-            $sc = $WshShell.CreateShortcut($scPath)
-            $sc.TargetPath = '{str(exe_path)}'
-            $sc.Arguments = 'gui'
-            $sc.WorkingDirectory = '{str(target_folder)}'
-            $sc.IconLocation = '{str(icon_path)},0'
-            $sc.Description = 'RecoverX - Forensic Removable Storage Data Recovery'
-            $sc.Save()
-        }}
-    }}
-}}
+            reg_subkey = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RecoverX"
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_subkey) as key:
+                winreg.SetValueEx(
+                    key, "DisplayName", 0, winreg.REG_SZ, "RecoverX Forensic Data Recovery"
+                )
+                winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, _VERSION)
+                winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "RecoverX Open Source")
+                winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(target_folder))
+                winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(icon_path))
+                winreg.SetValueEx(
+                    key,
+                    "HelpLink",
+                    0,
+                    winreg.REG_SZ,
+                    "https://github.com/SriRamkunamsetty/data-recovery-software",
+                )
+                winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+                winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
 
-# 2. Start Menu Shortcut
-if ({' $true ' if self.create_start_menu else ' $false '}) {{
-    $smPath = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\RecoverX'
-    if (!(Test-Path $smPath)) {{ New-Item -ItemType Directory -Path $smPath -Force | Out-Null }}
-    $sc = $WshShell.CreateShortcut((Join-Path $smPath 'RecoverX.lnk'))
-    $sc.TargetPath = '{str(exe_path)}'
-    $sc.Arguments = 'gui'
-    $sc.WorkingDirectory = '{str(target_folder)}'
-    $sc.IconLocation = '{str(icon_path)},0'
-    $sc.Description = 'RecoverX - Forensic Removable Storage Data Recovery'
-    $sc.Save()
-}}
-
-# 3. Register in Windows Add/Remove Programs (Registry)
-$regKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RecoverX'
-if (!(Test-Path $regKey)) {{ New-Item -Path $regKey -Force | Out-Null }}
-Set-ItemProperty -Path $regKey -Name 'DisplayName' -Value 'RecoverX Forensic Data Recovery'
-Set-ItemProperty -Path $regKey -Name 'DisplayVersion' -Value '0.1.0'
-Set-ItemProperty -Path $regKey -Name 'Publisher' -Value 'RecoverX Open Source'
-Set-ItemProperty -Path $regKey -Name 'InstallLocation' -Value '{str(target_folder)}'
-Set-ItemProperty -Path $regKey -Name 'DisplayIcon' -Value '{str(icon_path)}'
-Set-ItemProperty -Path $regKey -Name 'HelpLink' -Value 'https://github.com/SriRamkunamsetty/data-recovery-software'
-Set-ItemProperty -Path $regKey -Name 'NoModify' -Value 1 -Type DWord
-Set-ItemProperty -Path $regKey -Name 'NoRepair' -Value 1 -Type DWord
-"""
-        subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False,
-        )
+        if self.create_desktop or self.create_start_menu:
+            ps_env = os.environ.copy()
+            ps_env["RECOVERX_EXE"] = str(exe_path)
+            ps_env["RECOVERX_DIR"] = str(target_folder)
+            ps_env["RECOVERX_ICON"] = str(icon_path)
+            ps_env["RECOVERX_DESKTOP"] = "1" if self.create_desktop else "0"
+            ps_env["RECOVERX_STARTMENU"] = "1" if self.create_start_menu else "0"
+            subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    _SHORTCUT_PS_SCRIPT,
+                ],
+                env=ps_env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
 
 
 class InstallerWindow(QMainWindow):
@@ -309,7 +339,7 @@ class InstallerWindow(QMainWindow):
         app_name = QLabel("<strong>RecoverX Setup</strong>")
         app_name.setStyleSheet("font-size: 18px; color: #ffffff;")
         htext.addWidget(app_name)
-        app_sub = QLabel("Forensic Removable Storage Data Recovery • v0.1.0")
+        app_sub = QLabel(f"Forensic Removable Storage Data Recovery • v{_VERSION}")
         app_sub.setStyleSheet("font-size: 11px; color: #94a3b8;")
         htext.addWidget(app_sub)
         header.addLayout(htext)

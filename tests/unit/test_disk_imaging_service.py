@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -201,3 +202,78 @@ def test_destination_on_source_refused(tmp_path: Path) -> None:
         service = DiskImagingService(resolver=resolver)
         with pytest.raises(DestinationOnSourceError, match=r"(?i)same volume"):
             service.acquire_image(reader, dest_path)
+
+
+def test_scrape_periodic_checkpoint_and_atomic_final_meta(tmp_path: Path) -> None:
+    """Scrape pass saves periodic checkpoints and writes .info.json atomically."""
+    src_path = tmp_path / "scrape_bad.img"
+    _create_source_image(src_path, size_bytes=32 * 1024)  # 64 sectors
+    dest_path = tmp_path / "dest" / "scraped.img"
+
+    # Make sectors 0..20 unreadable (20 bad sectors > 16 bad sector scrape checkpoint threshold)
+    bad_range = ByteRange(0, 20 * 512)
+    fault_cfg = FaultConfig(unreadable_ranges=[bad_range])
+
+    resolver = FakeVolumeIdentityResolver()
+    service = DiskImagingService(resolver=resolver)
+
+    save_calls = 0
+    orig_save = RangeStatusMap.save_file
+
+    def tracked_save(self_map: RangeStatusMap, path: Path | str) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        orig_save(self_map, path)
+
+    with (
+        DiskImageReader(src_path) as base_reader,
+        patch.object(RangeStatusMap, "save_file", autospec=True, side_effect=tracked_save),
+    ):
+        fault_reader = FaultInjectionReader(base_reader, config=fault_cfg)
+        cfg = ImagingConfig(
+            block_size_bytes=4096,
+            initial_skip_sectors=4,
+            enable_trim_pass=True,
+            enable_scrape_pass=True,
+            checkpoint_interval_seconds=3600.0,  # Force bad-sector threshold to trigger
+        )
+        res = service.acquire_image(fault_reader, dest_path, config=cfg)
+
+    assert res.bad_sectors == 20
+    assert res.is_complete is False
+    # init + copy_finished + trim_finished + >=1 periodic scrape + scrape_finished
+    assert save_calls >= 5
+    assert not dest_path.with_suffix(f"{dest_path.suffix}.info.json.tmp").exists()
+    assert res.metadata_path.exists()
+
+
+def test_cancellation_flushes_and_fsyncs_before_checkpoint(tmp_path: Path) -> None:
+    """Cancellation calls os.fsync before checkpointing."""
+    src_path = tmp_path / "cancel_fsync.img"
+    _create_source_image(src_path, size_bytes=32 * 1024)
+    dest_path = tmp_path / "dest" / "cancelled.img"
+
+    resolver = FakeVolumeIdentityResolver()
+    service = DiskImagingService(resolver=resolver)
+
+    calls = 0
+
+    def cancel_after_one() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls > 1
+
+    with (
+        DiskImageReader(src_path) as reader,
+        patch("recoverx.services.disk_imaging_service.os.fsync") as fsync_mock,
+        pytest.raises(ImagingCancelledError),
+    ):
+        service.acquire_image(
+            reader,
+            dest_path,
+            config=ImagingConfig(block_size_bytes=4096),
+            should_cancel=cancel_after_one,
+        )
+
+    # Pre-alloc fsync + cancellation fsync + atomic meta fsync >= 3
+    assert fsync_mock.call_count >= 3

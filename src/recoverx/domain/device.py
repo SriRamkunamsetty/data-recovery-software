@@ -92,7 +92,7 @@ class StorageDevice:
     bus_type: str  # "USB", "SD", "SCSI", "NVMe", "Image"
     physical_disk_number: int | None
     drive_letters: tuple[str, ...]
-    is_removable: bool
+    is_removable: bool | None
     is_read_only: bool
     triage_status: DeviceTriageStatus
     triage_notes: str = ""

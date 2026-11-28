@@ -4,15 +4,17 @@ import html
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from recoverx.carving.registry import SignatureRegistry
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.domain.device import DeviceIdentity
 from recoverx.domain.enums import CandidateStatus
 from recoverx.domain.partition import PartitionInfo
 from recoverx.domain.recovery import RecoveryResult
+from recoverx.domain.scan import BadSectorRange
 from recoverx.domain.session import DeviceTriageResult
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,16 @@ class ForensicReportData:
     scan_duration_seconds: float
     carving_executed: bool
     app_version: str = "0.1.0"
+    post_scan_sector0_hash: str = ""
+    bad_sectors_count: int = 0
+    bad_sector_ranges: list[BadSectorRange] = field(default_factory=list)
+
+
+def _registered_carving_formats() -> list[str]:
+    """Return deduplicated registered carving format names from SignatureRegistry."""
+    return list(
+        dict.fromkeys(sig.format_name for sig in SignatureRegistry.default_registry().signatures)
+    )
 
 
 class ReportService:
@@ -84,6 +96,7 @@ class ReportService:
                 "physical_sector_size": report_data.source_identity.physical_sector_size,
                 "disk_identifier": report_data.source_identity.disk_identifier,
                 "sector0_sha256": report_data.source_identity.sector0_hash,
+                "post_scan_sector0_sha256": report_data.post_scan_sector0_hash,
             },
             "triage": {
                 "status": report_data.triage_result.status.value,
@@ -111,6 +124,19 @@ class ReportService:
                 "total_candidates": len(report_data.candidates),
                 "status_breakdown": status_counts,
                 "format_breakdown": format_counts,
+                "bad_sectors_count": report_data.bad_sectors_count,
+                "bad_sector_ranges": [
+                    {
+                        "start_sector": r.start_sector,
+                        "sector_count": r.sector_count,
+                        "end_sector": r.end_sector,
+                        "status": r.status,
+                        "error_message": r.error_message,
+                    }
+                    for r in report_data.bad_sector_ranges
+                ],
+                "supported_filesystems": ["FAT12", "FAT16", "FAT32", "exFAT", "NTFS", "ext4"],
+                "supported_carving_formats": _registered_carving_formats(),
             },
             "recovery_summary": {
                 "total_files_recovered": len(successful_recoveries),
@@ -128,6 +154,8 @@ class ReportService:
                     "source_offset": c.source_offset,
                     "source_method": c.source_method.value,
                     "status": c.status.value,
+                    "allocation_state": c.allocation_state.value,
+                    "status_reason": c.status_reason,
                     "sha256_hash": c.sha256_hash,
                     "created_at": c.created_at,
                     "modified_at": c.modified_at,
@@ -191,13 +219,19 @@ class ReportService:
             rec = rec_map.get(c.candidate_id)
             rec_status = rec.status if rec else "Not extracted"
             rec_hash = rec.actual_sha256 if (rec and rec.actual_sha256) else (c.sha256_hash or "-")
+            hash_display = f"{rec_hash[:16]}..." if rec_hash != "-" else "-"
+            reason_parts = [part for part in (c.status_reason, c.notes) if part]
+            reason_display = "; ".join(reason_parts) if reason_parts else "-"
 
             status_badge_class = (
-                "badge-success" if c.status == CandidateStatus.PREVIEW_VALIDATED else "badge-info"
+                "badge-success"
+                if c.status
+                in (CandidateStatus.PREVIEW_VALIDATED, CandidateStatus.STRUCTURE_VALIDATED)
+                else "badge-info"
             )
             if c.status in (
                 CandidateStatus.TRUNCATED,
-                CandidateStatus.CORRUPTED,
+                CandidateStatus.UNVERIFIED,
                 CandidateStatus.RECOVERY_FAILED,
             ):
                 status_badge_class = "badge-danger"
@@ -212,10 +246,24 @@ class ReportService:
                 f"<td>{html.escape(c.source_method.value)}</td>"
                 f'<td><span class="badge {status_badge_class}">'
                 f"{html.escape(c.status.value)}</span></td>"
-                f"<td><code>{html.escape(rec_hash[:16])}...</code></td>"
+                f"<td>{html.escape(c.allocation_state.value)}</td>"
+                f"<td><code>{html.escape(hash_display)}</code></td>"
                 f"<td>{html.escape(rec_status)}</td>"
+                f"<td>{html.escape(reason_display)}</td>"
                 f"</tr>"
             )
+
+        bad_sector_rows = [
+            f"<tr>"
+            f"<td>{r.start_sector}</td>"
+            f"<td>{r.end_sector}</td>"
+            f"<td>{r.sector_count}</td>"
+            f"<td>{html.escape(r.status)}</td>"
+            f"<td>{html.escape(r.error_message or '-')}</td>"
+            f"</tr>"
+            for r in report_data.bad_sector_ranges
+        ]
+        supported_formats_text = ", ".join(_registered_carving_formats())
 
         # Build partition rows
         part_rows = []
@@ -356,8 +404,10 @@ class ReportService:
         </div>
       </div>
     </div>
-    <p>Sector 0 Fingerprint (SHA-256):
+    <p>Sector 0 Fingerprint (Pre-Scan SHA-256):
        <code>{html.escape(report_data.source_identity.sector0_hash or "N/A")}</code></p>
+    <p>Sector 0 Fingerprint (Post-Scan SHA-256):
+       <code>{html.escape(report_data.post_scan_sector0_hash or "Not recorded")}</code></p>
 
     <h2>Triage & Health Assessment</h2>
     <p>Status: <strong>{html.escape(report_data.triage_result.status.value)}</strong></p>
@@ -400,7 +450,31 @@ class ReportService:
         <div class="card-title">Scan Duration</div>
         <div class="card-value">{report_data.scan_duration_seconds:.1f} s</div>
       </div>
+      <div class="card">
+        <div class="card-title">Bad Sectors Detected</div>
+        <div class="card-value">{report_data.bad_sectors_count:,}</div>
+      </div>
     </div>
+
+    <h2>Bad Sector Map</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Start Sector</th>
+          <th>End Sector</th>
+          <th>Sector Count</th>
+          <th>Status</th>
+          <th>Read Error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+            "".join(bad_sector_rows)
+            if bad_sector_rows
+            else "<tr><td colspan='5'>No bad sector ranges recorded.</td></tr>"
+        }
+      </tbody>
+    </table>
 
     <h2>Discovered File Formats</h2>
     <table>
@@ -422,10 +496,9 @@ class ReportService:
 
     <h2>Verified Scope & Factual Limitations</h2>
     <div class="notice">
-      <p><strong>Supported Filesystems:</strong> FAT12, FAT16, FAT32, exFAT, NTFS
-        (metadata recovery & unallocated cluster verification).</p>
-      <p><strong>Supported Carving Formats:</strong> JPEG, PNG, PDF, ZIP / OOXML,
-        MP4 / MOV, HEIC, GIF, BMP, WAV / AVI, MP3, TIFF / RAW, SQLite.</p>
+      <p><strong>Supported Filesystems:</strong> FAT12, FAT16, FAT32, exFAT, NTFS, ext4
+        (metadata recovery &amp; unallocated block/cluster verification).</p>
+      <p><strong>Supported Carving Formats:</strong> {html.escape(supported_formats_text)}.</p>
       <p><strong>Honest Forensic Boundaries:</strong> Deleted files with fragmented,
         non-contiguous clusters or overwritten data blocks cannot be fully reconstructed
         without valid metadata allocation chains. All statuses reflect real file integrity.</p>
@@ -442,12 +515,14 @@ class ReportService:
           <th>Source Offset</th>
           <th>Method</th>
           <th>Factual Status</th>
+          <th>Allocation State</th>
           <th>SHA-256 (Prefix)</th>
           <th>Outcome</th>
+          <th>Status Reason / Notes</th>
         </tr>
       </thead>
       <tbody>
-        {"".join(cand_rows) if cand_rows else "<tr><td colspan='9'>No candidates.</td></tr>"}
+        {"".join(cand_rows) if cand_rows else "<tr><td colspan='11'>No candidates.</td></tr>"}
       </tbody>
     </table>
 

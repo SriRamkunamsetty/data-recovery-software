@@ -83,7 +83,7 @@ def test_end_to_end_session_recovery_workflow(tmp_path: Path) -> None:
 
         # Verify candidate status
         assert photo_cand.status in (
-            CandidateStatus.PREVIEW_VALIDATED,
+            CandidateStatus.STRUCTURE_VALIDATED,
             CandidateStatus.METADATA_RECOVERED,
         )
         assert doc_cand.status == CandidateStatus.METADATA_RECOVERED

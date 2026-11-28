@@ -9,11 +9,12 @@ from recoverx.domain.recovery import RecoveryResult
 from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
 from recoverx.infrastructure.storage.resolver import VolumeIdentityResolver
 from recoverx.services.destination_validator import (
+    check_destination_capacity,
     resolve_collision,
     sanitize_relative_path,
     validate_destination_directory,
 )
-from recoverx.services.destination_writer import RecoveryDestinationWriter
+from recoverx.services.destination_writer import RecoveryDestinationWriter, RecoveryWriteError
 
 RecoveryProgressCallback = Callable[[int, int, RecoveryCandidate, RecoveryResult], None]
 
@@ -52,6 +53,28 @@ class RecoveryService:
             resolver=self.resolver,
             work_directory=work_directory,
         )
+
+        # Step 1b: Evaluate SKIP collisions before summing required capacity (M24)
+        if candidates:
+            candidates_to_write: list[RecoveryCandidate] = []
+            for cand in candidates:
+                if collision_policy == CollisionPolicy.SKIP:
+                    safe_rel_path = sanitize_relative_path(cand.relative_path, cand.filename)
+                    target_path = validated_dest / safe_rel_path
+                    if resolve_collision(target_path, collision_policy) is None:
+                        continue
+                candidates_to_write.append(cand)
+
+            if candidates_to_write:
+                total_required = sum(max(0, c.size_bytes) for c in candidates_to_write)
+                max_single = max((max(0, c.size_bytes) for c in candidates_to_write), default=0)
+                ok_cap, cap_err = check_destination_capacity(
+                    validated_dest,
+                    required_bytes=total_required,
+                    max_single_file_bytes=max_single,
+                )
+                if not ok_cap:
+                    raise RecoveryWriteError(cap_err or "Destination capacity check failed.")
 
         results: list[RecoveryResult] = []
         total_candidates = len(candidates)

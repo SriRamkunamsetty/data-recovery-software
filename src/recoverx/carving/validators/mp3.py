@@ -78,6 +78,22 @@ class Mp3Validator(FormatValidator):
 
             curr_offset += id3_total_size
 
+            # Skip optional null padding after ID3v2 tag (up to 64 KiB)
+            pad_limit = min(limit_offset, curr_offset + 65536)
+            while curr_offset < pad_limit:
+                try:
+                    pad_buf = device.read_at(curr_offset, min(1024, pad_limit - curr_offset))
+                except DeviceReadError:
+                    break
+                if not pad_buf:
+                    break
+                non_zero = 0
+                while non_zero < len(pad_buf) and pad_buf[non_zero] == 0:
+                    non_zero += 1
+                curr_offset += non_zero
+                if non_zero < len(pad_buf):
+                    break
+
         # 2. Walk MPEG audio frames
         frames_walked = 0
 
@@ -96,7 +112,8 @@ class Mp3Validator(FormatValidator):
 
             # Check for trailing ID3v1 tag (128 bytes starting with "TAG")
             if frame_hdr[:3] == b"TAG":
-                curr_offset += 128
+                if bytes_left >= 128:
+                    curr_offset += 128
                 break
 
             b0, b1, b2, _b3 = frame_hdr
@@ -112,8 +129,8 @@ class Mp3Validator(FormatValidator):
             samplerate_idx = (b2 >> 2) & 0x03
             padding = (b2 >> 1) & 0x01
 
-            # Version: 3=MPEG1, 2=MPEG2, 0=MPEG2.5, 1=reserved
-            if version_bits == 1 or layer_bits == 0:
+            # Version: 3=MPEG1, 2=MPEG2, 0=MPEG2.5, 1=reserved; Layer III must be layer_bits == 1
+            if version_bits == 1 or layer_bits != 1:
                 break
             if bitrate_idx == 0 or bitrate_idx == 15 or samplerate_idx == 3:
                 break
@@ -142,7 +159,7 @@ class Mp3Validator(FormatValidator):
             else:
                 frame_len = (72 * bitrate_kbps * 1000) // samplerate_hz + padding
 
-            if frame_len < 4 or frame_len > 8192:
+            if frame_len < 4 or frame_len > 8192 or curr_offset + frame_len > limit_offset:
                 break
 
             frames_walked += 1
@@ -152,7 +169,7 @@ class Mp3Validator(FormatValidator):
         if frames_walked >= 5:
             tag_str = "yes" if has_id3 else "no"
             return ValidationResult(
-                status=CandidateStatus.PREVIEW_VALIDATED,
+                status=CandidateStatus.STRUCTURE_VALIDATED,
                 size_bytes=total_size,
                 extension=self.default_extension,
                 notes=f"Valid MP3 stream ({frames_walked} frames, ID3={tag_str})",

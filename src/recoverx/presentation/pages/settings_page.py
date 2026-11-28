@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from recoverx._version import __version__
 from recoverx.presentation.capabilities import capability_rows
 from recoverx.presentation.design import motion, tokens
 from recoverx.presentation.pages.base import Page
@@ -268,7 +269,7 @@ class SettingsPage(Page):
                 "writes to them.",
             ),
             ("shield", "No network access in core recovery. Nothing is uploaded."),
-            ("info", "Version 0.1.0 (beta)"),
+            ("info", f"Version {__version__}"),
         ):
             rr = QHBoxLayout()
             rr.setSpacing(12)

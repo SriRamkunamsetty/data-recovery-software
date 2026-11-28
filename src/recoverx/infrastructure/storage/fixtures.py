@@ -94,9 +94,18 @@ class SyntheticImageBuilder:
 
         # Build in-memory buffer or file depending on size
         with open(out_path, "wb") as f:
-            # Create sparse / filled file of total_size_bytes
-            f.seek(self.total_size_bytes - 1)
-            f.write(self.fill_byte)
+            if self.fill_byte == b"\x00":
+                # Fast sparse zero-fill
+                f.seek(self.total_size_bytes - 1)
+                f.write(self.fill_byte)
+            else:
+                chunk_size = min(1024 * 1024, self.total_size_bytes)
+                full_chunk = self.fill_byte * chunk_size
+                remaining = self.total_size_bytes
+                while remaining > 0:
+                    to_write = min(remaining, len(full_chunk))
+                    f.write(full_chunk[:to_write] if to_write < len(full_chunk) else full_chunk)
+                    remaining -= to_write
             f.seek(0)
 
             # Write raw regions and files

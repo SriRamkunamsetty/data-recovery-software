@@ -26,8 +26,21 @@ from recoverx.infrastructure.storage.range_map import RangeStatusMap
 from recoverx.infrastructure.storage.resolver import (
     VolumeIdentityResolver,
 )
+from recoverx.services.destination_validator import check_destination_capacity
 
 logger = logging.getLogger(__name__)
+
+_SCRAPE_CHECKPOINT_BAD_SECTORS = 16
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write a JSON object atomically using temp file, flush, fsync, and os.replace."""
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
 
 
 class ImagingError(Exception):
@@ -84,8 +97,15 @@ class DiskImagingService:
         start_time_iso = datetime.now(UTC).isoformat()
         start_time_mono = time.monotonic()
 
-        # 2. Check for resume
+        # 2. Check for resume and verify destination space / max file size (M24)
         is_resuming = resume and dest_path.exists() and map_path.exists()
+        ok_cap, cap_err = check_destination_capacity(
+            dest_dir,
+            required_bytes=0 if is_resuming else total_bytes,
+            max_single_file_bytes=total_bytes,
+        )
+        if not ok_cap:
+            raise ImagingError(cap_err or "Destination capacity check failed.")
         if is_resuming:
             logger.info("Resuming imaging from checkpoint map %s", map_path)
             self._verify_resume_identity(meta_path, source_device.identity)
@@ -135,12 +155,7 @@ class DiskImagingService:
                 "phase": phase,
                 "is_complete": False,
             }
-            tmp_meta = meta_path.with_suffix(f"{meta_path.suffix}.tmp")
-            with open(tmp_meta, "w", encoding="utf-8") as f_meta:
-                json.dump(meta_data, f_meta, indent=2)
-                f_meta.flush()
-                os.fsync(f_meta.fileno())
-            os.replace(tmp_meta, meta_path)
+            _write_json_atomic(meta_path, meta_data)
 
             last_checkpoint_mono = time.monotonic()
             bytes_written_since_checkpoint = 0
@@ -167,6 +182,8 @@ class DiskImagingService:
 
                 while curr_sec < end_sec:
                     if should_cancel and should_cancel():
+                        img_file.flush()
+                        os.fsync(img_file.fileno())
                         save_checkpoint(curr_sec, "cancelled")
                         raise ImagingCancelledError("Imaging cancelled during copy pass.")
 
@@ -229,6 +246,8 @@ class DiskImagingService:
                 untrimmed_ranges = range_map.get_ranges_by_status(SectorStatus.NON_TRIMMED)
                 for r in untrimmed_ranges:
                     if should_cancel and should_cancel():
+                        img_file.flush()
+                        os.fsync(img_file.fileno())
                         save_checkpoint(r.start_sector, "cancelled")
                         raise ImagingCancelledError("Imaging cancelled during trim pass.")
 
@@ -292,9 +311,12 @@ class DiskImagingService:
                     SectorStatus.NON_SCRAPED
                 ) + range_map.get_ranges_by_status(SectorStatus.NON_TRIMMED)
 
+                bad_since_checkpoint = 0
                 for r in scrape_candidates:
                     for sec in range(r.start_sector, r.start_sector + r.sector_count):
                         if should_cancel and should_cancel():
+                            img_file.flush()
+                            os.fsync(img_file.fileno())
                             save_checkpoint(sec, "cancelled")
                             raise ImagingCancelledError("Imaging cancelled during scrape pass.")
 
@@ -328,9 +350,19 @@ class DiskImagingService:
                                 SectorStatus.BAD,
                                 error_message=last_err or "Unreadable sector",
                             )
+                            bad_since_checkpoint += 1
+
+                        now = time.monotonic()
+                        if (
+                            bad_since_checkpoint >= _SCRAPE_CHECKPOINT_BAD_SECTORS
+                            or now - last_checkpoint_mono >= cfg.checkpoint_interval_seconds
+                        ):
+                            img_file.flush()
+                            os.fsync(img_file.fileno())
+                            save_checkpoint(sec, "scrape")
+                            bad_since_checkpoint = 0
 
                         if progress_callback:
-                            now = time.monotonic()
                             progress = ImagingProgress(
                                 phase="scrape",
                                 bytes_finished=range_map.finished_sectors_count * sector_size,
@@ -394,8 +426,7 @@ class DiskImagingService:
             "is_complete": is_complete,
             "sha256": image_sha256,
         }
-        with open(meta_path, "w", encoding="utf-8") as f_meta:
-            json.dump(final_meta, f_meta, indent=2)
+        _write_json_atomic(meta_path, final_meta)
 
         notes: list[str] = []
         if is_complete:

@@ -12,6 +12,7 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
 
 from recoverx.domain.enums import RecoverySourceMethod
+from recoverx.domain.recovery import RecoveryResult
 from recoverx.domain.session import DeviceTriageResult
 from recoverx.presentation.device_view import format_size
 from recoverx.presentation.pages.base import Page
@@ -89,6 +90,9 @@ class RecoveryReportPage(Page):
         self.triage_lbl = grid.add("Health check")
         self.methods_lbl = grid.add("Methods used")
         self.fingerprint_lbl = grid.add("Sector 0 SHA-256 (at session start)", "-", mono=True)
+        self.recovered_files_lbl = grid.add("Files recovered", "—")
+        self.bad_sectors_lbl = grid.add("Unreadable sectors", "0")
+        self.post_hash_lbl = grid.add("Sector 0 SHA-256 (post-scan)", "—", mono=True)
         ov.body.addWidget(grid)
         self.content_layout.addWidget(ov)
 
@@ -138,11 +142,11 @@ class RecoveryReportPage(Page):
                 "Every candidate is listed with its method, offset and verification status.",
             ),
             (
-                "info",
-                "primary",
-                "Recovered files",
-                "Per-file recovery results and a post-scan source check are not stored "
-                "in this report yet.",
+                "check",
+                "ok",
+                "Recovered files & post-scan check",
+                "Per-file recovery outcomes, unreadable sector counts, and post-scan sector 0 "
+                "verification hashes are included when recorded in the active session.",
             ),
         ):
             r = QHBoxLayout()
@@ -193,9 +197,16 @@ class RecoveryReportPage(Page):
             self.legend_layout.addWidget(holder)
 
     # ------------------------------------------------------------------- data
-    def load_session(self, session_id: str) -> None:
-        """Load a session and show its report. Shows only what the database holds."""
+    def load_session(
+        self,
+        session_id: str,
+        recovery_results: list[RecoveryResult] | None = None,
+        post_scan_sector0_hash: str = "",
+        bad_sectors_count: int = 0,
+    ) -> None:
+        """Load a session and show its report from persisted + active-session telemetry."""
         self.current_session_id = session_id
+        results = list(recovery_results) if recovery_results else []
         try:
             session = self.session_service.get_session(session_id)
             if not session:
@@ -209,6 +220,23 @@ class RecoveryReportPage(Page):
                 can_scan=True,
                 recommend_imaging=False,
             )
+            has_metadata = any(
+                c.source_method in (RecoverySourceMethod.METADATA, RecoverySourceMethod.BOTH)
+                for c in candidates
+            )
+            has_carving = any(
+                c.source_method
+                in (
+                    RecoverySourceMethod.CARVED,
+                    RecoverySourceMethod.CARVING,
+                    RecoverySourceMethod.BOTH,
+                )
+                for c in candidates
+            )
+            has_reassembled = any(
+                c.source_method == RecoverySourceMethod.REASSEMBLED for c in candidates
+            )
+            carving_executed = has_carving or has_reassembled
             report = ForensicReportData(
                 report_id=f"rep_{session_id}_{int(time.time())}",
                 session_id=session_id,
@@ -217,11 +245,11 @@ class RecoveryReportPage(Page):
                 triage_result=triage,
                 partitions=partitions,
                 candidates=candidates,
-                recovery_results=[],
+                recovery_results=results,
                 scan_duration_seconds=max(0.0, session.updated_at - session.created_at),
-                carving_executed=any(
-                    c.source_method == RecoverySourceMethod.CARVED for c in candidates
-                ),
+                carving_executed=carving_executed,
+                post_scan_sector0_hash=post_scan_sector0_hash,
+                bad_sectors_count=max(0, int(bad_sectors_count)),
             )
             self.current_report_data = report
             self.subtitle.setText(f"Session {session_id}")
@@ -238,13 +266,31 @@ class RecoveryReportPage(Page):
                 f"{h[:20]}…{h[-8:]}" if len(h) > 32 else (h or "Not recorded")
             )
             self.fingerprint_lbl.setToolTip(h)
+            ph = post_scan_sector0_hash or ""
+            self.post_hash_lbl.setText(
+                f"{ph[:20]}…{ph[-8:]}" if len(ph) > 32 else (ph or "Not recorded")
+            )
+            self.post_hash_lbl.setToolTip(ph)
             self.duration_lbl.setText(f"{report.scan_duration_seconds:.0f} s")
             self.candidates_lbl.setText(f"{len(candidates):,} candidates")
             self.recovered_bytes_lbl.setText(format_size(sum(c.size_bytes for c in candidates)))
+            if results:
+                ok_count = sum(1 for r in results if r.is_successful)
+                ok_bytes = sum(r.bytes_written for r in results if r.is_successful)
+                self.recovered_files_lbl.setText(
+                    f"{ok_count:,} / {len(results):,} ({format_size(ok_bytes)})"
+                )
+            else:
+                self.recovered_files_lbl.setText("0 (not extracted)")
+            self.bad_sectors_lbl.setText(f"{report.bad_sectors_count:,}")
             self.triage_lbl.setText(session.triage_status.value)
-            methods = ["Filesystem metadata"]
-            if report.carving_executed:
+            methods: list[str] = []
+            if has_metadata or not carving_executed:
+                methods.append("Filesystem metadata")
+            if has_carving:
                 methods.append("Signature carving")
+            if has_reassembled:
+                methods.append("Bi-fragment reassembly")
             self.methods_lbl.setText(" + ".join(methods))
             counts = dict.fromkeys((*CATEGORIES, "Other"), 0)
             for c in candidates:

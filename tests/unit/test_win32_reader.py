@@ -1,6 +1,7 @@
 """Unit tests for Windows raw device reader with sector alignment and safety invariants."""
 
 import hashlib
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ from recoverx.infrastructure.storage.base import (
     DeviceClosedError,
     DeviceDisconnectedError,
     DeviceOutOfBoundsError,
+    DeviceReadError,
 )
 from recoverx.infrastructure.storage.win32.reader import WindowsRawDeviceReader
 
@@ -161,3 +163,85 @@ def test_windows_raw_device_reader_cancel() -> None:
         mock_cancel.assert_called_once_with(104)
         reader.close()
         assert reader.cancel() is False
+
+
+def test_windows_raw_device_reader_short_read_raises() -> None:
+    """Short reads from win32_read_file raise DeviceReadError instead of truncating."""
+    responses = [b"\x00" * 512, b"\x00" * 100]
+
+    with (
+        patch("recoverx.infrastructure.storage.win32.reader.win32_create_file", return_value=105),
+        patch("recoverx.infrastructure.storage.win32.reader.win32_close_handle"),
+        patch.object(WindowsRawDeviceReader, "_query_geometry", return_value=(8192, 512)),
+        patch("recoverx.infrastructure.storage.win32.reader.win32_seek"),
+        patch(
+            "recoverx.infrastructure.storage.win32.reader.win32_read_file",
+            side_effect=responses,
+        ),
+    ):
+        reader = WindowsRawDeviceReader(device_path=r"\\.\PhysicalDrive6", physical_disk_number=6)
+        with pytest.raises(DeviceReadError, match="Short read"):
+            reader.read_at(512, 512)
+        reader.close()
+
+
+def test_windows_raw_device_reader_missing_sector0_hash_fails_revalidation() -> None:
+    """If initial sector 0 could not be hashed, revalidate_identity must refuse."""
+    with (
+        patch("recoverx.infrastructure.storage.win32.reader.win32_create_file", return_value=106),
+        patch("recoverx.infrastructure.storage.win32.reader.win32_close_handle"),
+        patch.object(WindowsRawDeviceReader, "_query_geometry", return_value=(8192, 512)),
+        patch("recoverx.infrastructure.storage.win32.reader.win32_seek"),
+        patch(
+            "recoverx.infrastructure.storage.win32.reader.win32_read_file",
+            side_effect=DeviceReadError("Sector 0 unreadable"),
+        ),
+    ):
+        reader = WindowsRawDeviceReader(device_path=r"\\.\PhysicalDrive7", physical_disk_number=7)
+        assert reader.identity.sector0_hash == ""
+        with pytest.raises(DeviceDisconnectedError, match="sector 0 fingerprint is missing"):
+            reader.revalidate_identity()
+        reader.close()
+
+
+def test_windows_raw_device_reader_serializes_concurrent_reads(mock_storage_data: bytes) -> None:
+    """Concurrent read_at calls hold _io_lock across seek+read so offsets cannot interleave."""
+    pos_tls = [0]
+
+    def fake_seek(handle: int, offset: int) -> int:
+        pos_tls[0] = offset
+        return offset
+
+    def fake_read(handle: int, length: int) -> bytes:
+        off = pos_tls[0]
+        return mock_storage_data[off : off + length]
+
+    errors: list[Exception] = []
+    with (
+        patch("recoverx.infrastructure.storage.win32.reader.win32_create_file", return_value=107),
+        patch("recoverx.infrastructure.storage.win32.reader.win32_close_handle"),
+        patch.object(WindowsRawDeviceReader, "_query_geometry", return_value=(8192, 512)),
+        patch("recoverx.infrastructure.storage.win32.reader.win32_seek", side_effect=fake_seek),
+        patch(
+            "recoverx.infrastructure.storage.win32.reader.win32_read_file",
+            side_effect=fake_read,
+        ),
+    ):
+        reader = WindowsRawDeviceReader(device_path=r"\\.\PhysicalDrive8", physical_disk_number=8)
+
+        def _worker(sector_idx: int) -> None:
+            try:
+                off = sector_idx * 512
+                for _ in range(30):
+                    assert reader.read_at(off, 512) == mock_storage_data[off : off + 512]
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        reader.close()
+
+    assert not errors

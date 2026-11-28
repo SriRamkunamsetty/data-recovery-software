@@ -52,16 +52,21 @@ def describe(dev: DiscoveredWindowsDevice) -> DeviceRow:
     else:
         status, tone, selectable = "Ready", "ok", True
         note = ""
-    if has_size and not dev.is_removable:
+    if has_size and dev.is_removable is False:
         note = "Fixed disk. Make sure this is not your Windows system drive before scanning."
         tone = "warn" if status == "Ready" else tone
+    kind_label = (
+        "Unknown"
+        if dev.is_removable is None
+        else ("Removable" if dev.is_removable else "Fixed disk")
+    )
     return DeviceRow(
         name=name,
         path=dev.device_path,
         capacity=format_size(dev.capacity_bytes) if has_size else "Unknown",
         bus=dev.bus_type or "Unknown",
         filesystems="/".join(dev.filesystem_types) if dev.filesystem_types else "Unknown",
-        kind="Removable" if dev.is_removable else "Fixed disk",
+        kind=kind_label,
         status=status,
         tone=tone,
         note=note,

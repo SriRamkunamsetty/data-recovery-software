@@ -78,6 +78,13 @@ class SyntheticNtfsBuilder:
         corrupt_fixup: bool = False,
         parent_record_index: int = 5,
         relative_dir: str = "",
+        fragmented: bool = False,
+        use_attribute_list: bool = False,
+        initialized_size: int | None = None,
+        creation_time: int = 0,
+        modification_time: int = 0,
+        si_flags: int = 0,
+        parent_sequence_number: int = 0,
     ) -> int:
         """Register a file to be embedded into the synthetic NTFS image."""
         is_res = (len(content) <= 400 and not is_directory) if is_resident is None else is_resident
@@ -85,12 +92,28 @@ class SyntheticNtfsBuilder:
         rec_idx = self._next_record_index
         self._next_record_index += 1
 
+        ext_indices: list[int] = []
         clus_count = (
             (len(content) + self.cluster_size - 1) // self.cluster_size if not is_res else 0
         )
-        first_cluster = self._next_cluster if not is_res else 0
+        runs: list[tuple[int, int]] = []
         if not is_res:
-            self._next_cluster += max(1, clus_count)
+            eff_count = max(1, clus_count)
+            if fragmented and eff_count > 1:
+                for _ in range(eff_count):
+                    runs.append((self._next_cluster, 1))
+                    self._next_cluster += 2  # Leave 1-cluster gap between fragments
+            else:
+                runs.append((self._next_cluster, eff_count))
+                self._next_cluster += eff_count
+
+        if use_attribute_list and not is_directory:
+            ext_count = 2 if (fragmented and len(runs) > 1) else 1
+            for _ in range(ext_count):
+                ext_indices.append(self._next_record_index)
+                self._next_record_index += 1
+
+        first_cluster = runs[0][0] if runs else 0
 
         self._files.append(
             {
@@ -103,9 +126,18 @@ class SyntheticNtfsBuilder:
                 "is_overwritten": is_overwritten,
                 "corrupt_fixup": corrupt_fixup,
                 "parent_record_index": parent_record_index,
+                "parent_sequence_number": parent_sequence_number,
                 "record_index": rec_idx,
+                "extension_indices": ext_indices,
                 "first_cluster": first_cluster,
                 "cluster_count": clus_count,
+                "runs": runs,
+                "fragmented": fragmented,
+                "use_attribute_list": use_attribute_list,
+                "initialized_size": initialized_size,
+                "creation_time": creation_time,
+                "modification_time": modification_time,
+                "si_flags": si_flags,
             }
         )
         return rec_idx
@@ -148,23 +180,32 @@ class SyntheticNtfsBuilder:
             content = f["content"]
             is_deleted = f["is_deleted"]
             is_res = f["is_resident"]
-            first_clus = f["first_cluster"]
+            runs: list[tuple[int, int]] = f["runs"]
             clus_count = f["cluster_count"]
             is_over = f["is_overwritten"]
+            init_sz = f["initialized_size"]
+            eff_init = len(content) if init_sz is None else min(init_sz, len(content))
 
             # Write data to cluster heap if non-resident
-            if not is_res and clus_count > 0:
-                data_offset = first_clus * self.cluster_size
-                img[data_offset : data_offset + len(content)] = content
+            if not is_res and clus_count > 0 and runs:
+                # Write payload bytes across runs, placing 0xAA beyond initialized_size
+                disk_payload = content[:eff_init] + (b"\xaa" * (len(content) - eff_init))
+                src_pos = 0
+                for run_lcn, run_clus in runs:
+                    run_cap = run_clus * self.cluster_size
+                    chunk = disk_payload[src_pos : src_pos + run_cap]
+                    if chunk:
+                        data_offset = run_lcn * self.cluster_size
+                        img[data_offset : data_offset + len(chunk)] = chunk
+                        src_pos += len(chunk)
 
-                # If file is active or overwritten, mark in bitmap
-                if not is_deleted or is_over:
-                    for c in range(clus_count):
-                        target_c = first_clus + c
-                        if target_c < total_clusters:
-                            bitmap_bytes[target_c >> 3] |= 1 << (target_c & 7)
+                    if not is_deleted or is_over:
+                        for c in range(run_clus):
+                            target_c = run_lcn + c
+                            if target_c < total_clusters:
+                                bitmap_bytes[target_c >> 3] |= 1 << (target_c & 7)
 
-            # Build MFT record
+            # Build MFT record(s)
             if f["is_directory"]:
                 rec_bytes = self._create_directory_record(
                     rec_idx=rec_idx,
@@ -172,7 +213,28 @@ class SyntheticNtfsBuilder:
                     name=f["filename"],
                     is_deleted=is_deleted,
                     corrupt_fixup=f["corrupt_fixup"],
+                    parent_seq=f["parent_sequence_number"],
                 )
+                mft_records[rec_idx] = rec_bytes
+            elif f["use_attribute_list"]:
+                created_recs = self._create_file_with_attribute_list(
+                    rec_idx=rec_idx,
+                    ext_indices=f["extension_indices"],
+                    parent_idx=f["parent_record_index"],
+                    parent_seq=f["parent_sequence_number"],
+                    name=f["filename"],
+                    content=content,
+                    is_deleted=is_deleted,
+                    is_resident=is_res,
+                    runs=runs,
+                    initialized_size=eff_init,
+                    creation_time=f["creation_time"],
+                    modification_time=f["modification_time"],
+                    si_flags=f["si_flags"],
+                    corrupt_fixup=f["corrupt_fixup"],
+                )
+                for r_id, r_bytes in created_recs.items():
+                    mft_records[r_id] = r_bytes
             else:
                 rec_bytes = self._create_file_record(
                     rec_idx=rec_idx,
@@ -181,11 +243,21 @@ class SyntheticNtfsBuilder:
                     content=content,
                     is_deleted=is_deleted,
                     is_resident=is_res,
-                    first_cluster=first_clus,
-                    cluster_count=clus_count,
+                    runs=runs,
+                    initialized_size=eff_init,
+                    creation_time=f["creation_time"],
+                    modification_time=f["modification_time"],
+                    si_flags=f["si_flags"],
+                    parent_seq=f["parent_sequence_number"],
                     corrupt_fixup=f["corrupt_fixup"],
                 )
-            mft_records[rec_idx] = rec_bytes
+                mft_records[rec_idx] = rec_bytes
+
+            expected_content = (
+                content[:eff_init] + (b"\x00" * (len(content) - eff_init))
+                if not is_res and eff_init < len(content)
+                else content
+            )
 
             rel_p = f["filename"]
             if f["relative_dir"]:
@@ -195,8 +267,8 @@ class SyntheticNtfsBuilder:
                 ExpectedNtfsFile(
                     filename=f["filename"],
                     relative_path=rel_p,
-                    content=content,
-                    sha256_hash=hashlib.sha256(content).hexdigest(),
+                    content=expected_content,
+                    sha256_hash=hashlib.sha256(expected_content).hexdigest(),
                     is_deleted=is_deleted,
                     is_overwritten=is_over,
                     is_resident=is_res,
@@ -264,6 +336,7 @@ class SyntheticNtfsBuilder:
         rec_idx: int,
         flags: int,
         corrupt_fixup: bool = False,
+        base_record_ref: int = 0,
     ) -> bytearray:
         """Construct raw 1024-byte record buffer with header and fixup array."""
         rec = bytearray(1024)
@@ -277,7 +350,7 @@ class SyntheticNtfsBuilder:
         struct.pack_into("<H", rec, 22, flags)
         struct.pack_into("<I", rec, 24, 1024)  # Real size
         struct.pack_into("<I", rec, 28, 1024)  # Allocated size
-        struct.pack_into("<Q", rec, 32, 0)  # Base record ref
+        struct.pack_into("<Q", rec, 32, base_record_ref)  # Base record ref
         struct.pack_into("<H", rec, 40, 1)  # Next attr id
         struct.pack_into("<I", rec, 44, rec_idx)  # Record number
 
@@ -326,6 +399,7 @@ class SyntheticNtfsBuilder:
         name: str,
         is_deleted: bool = False,
         corrupt_fixup: bool = False,
+        parent_seq: int = 0,
     ) -> bytes:
         """Create MFT directory record."""
         flags = 0x0002 if is_deleted else 0x0003  # 0x02 = dir, 0x01 = in-use
@@ -340,7 +414,9 @@ class SyntheticNtfsBuilder:
         curr += len(si)
 
         # File Name attribute
-        fn_data = self._make_file_name_data(parent_idx=parent_idx, name=name, is_dir=True)
+        fn_data = self._make_file_name_data(
+            parent_idx=parent_idx, name=name, is_dir=True, parent_seq=parent_seq
+        )
         fn_attr = self._make_resident_attr(0x30, fn_data)
         rec[curr : curr + len(fn_attr)] = fn_attr
         curr += len(fn_attr)
@@ -359,6 +435,12 @@ class SyntheticNtfsBuilder:
         is_resident: bool = True,
         first_cluster: int = 0,
         cluster_count: int = 0,
+        runs: list[tuple[int, int]] | None = None,
+        initialized_size: int | None = None,
+        creation_time: int = 0,
+        modification_time: int = 0,
+        si_flags: int = 0,
+        parent_seq: int = 0,
         corrupt_fixup: bool = False,
     ) -> bytes:
         """Create MFT regular file record."""
@@ -369,7 +451,12 @@ class SyntheticNtfsBuilder:
         curr = 56
 
         # Standard Information
-        si = self._make_resident_attr(0x10, b"\x00" * 48)
+        si_payload = self._make_standard_info_data(
+            creation_time=creation_time,
+            modification_time=modification_time,
+            flags=si_flags,
+        )
+        si = self._make_resident_attr(0x10, si_payload)
         rec[curr : curr + len(si)] = si
         curr += len(si)
 
@@ -379,6 +466,7 @@ class SyntheticNtfsBuilder:
             name=name,
             file_size=len(content),
             is_dir=False,
+            parent_seq=parent_seq,
         )
         fn_attr = self._make_resident_attr(0x30, fn_data)
         rec[curr : curr + len(fn_attr)] = fn_attr
@@ -388,10 +476,11 @@ class SyntheticNtfsBuilder:
         if is_resident:
             data_attr = self._make_resident_attr(0x80, content)
         else:
+            effective_runs = runs if runs else [(first_cluster, cluster_count)]
             data_attr = self._make_non_resident_attr(
                 real_size=len(content),
-                first_cluster=first_cluster,
-                cluster_count=cluster_count,
+                runs=effective_runs,
+                initialized_size=initialized_size,
             )
         rec[curr : curr + len(data_attr)] = data_attr
         curr += len(data_attr)
@@ -399,6 +488,126 @@ class SyntheticNtfsBuilder:
         # End marker
         struct.pack_into("<I", rec, curr, 0xFFFFFFFF)
         return bytes(rec)
+
+    def _create_file_with_attribute_list(
+        self,
+        rec_idx: int,
+        ext_indices: list[int],
+        parent_idx: int,
+        parent_seq: int,
+        name: str,
+        content: bytes,
+        is_deleted: bool,
+        is_resident: bool,
+        runs: list[tuple[int, int]],
+        initialized_size: int,
+        creation_time: int,
+        modification_time: int,
+        si_flags: int,
+        corrupt_fixup: bool,
+    ) -> dict[int, bytes]:
+        """Create a base MFT record with $ATTRIBUTE_LIST (0x20) + 1 or 2 extension records."""
+        flags = 0x0000 if is_deleted else 0x0001
+        base_rec = self._build_mft_record_shell(
+            rec_idx=rec_idx, flags=flags, corrupt_fixup=corrupt_fixup
+        )
+        curr = 56
+
+        si_payload = self._make_standard_info_data(
+            creation_time=creation_time,
+            modification_time=modification_time,
+            flags=si_flags,
+        )
+        si = self._make_resident_attr(0x10, si_payload)
+        base_rec[curr : curr + len(si)] = si
+        curr += len(si)
+
+        # Attribute list entries: $STANDARD_INFORMATION (base), $FILE_NAME (base), $DATA (ext)
+        al_items: list[tuple[int, int, int]] = [
+            (0x10, 0, rec_idx),
+            (0x30, 0, rec_idx),
+        ]
+        result: dict[int, bytes] = {}
+        base_ref = (1 << 48) | rec_idx
+
+        if is_resident or len(ext_indices) == 1:
+            ext_id = ext_indices[0]
+            al_items.append((0x80, 0, ext_id))
+            ext_rec = self._build_mft_record_shell(
+                rec_idx=ext_id, flags=flags, base_record_ref=base_ref
+            )
+            data_attr = (
+                self._make_resident_attr(0x80, content)
+                if is_resident
+                else self._make_non_resident_attr(
+                    real_size=len(content),
+                    runs=runs,
+                    initialized_size=initialized_size,
+                )
+            )
+            ext_rec[56 : 56 + len(data_attr)] = data_attr
+            struct.pack_into("<I", ext_rec, 56 + len(data_attr), 0xFFFFFFFF)
+            result[ext_id] = bytes(ext_rec)
+        else:
+            # Split runs across 2 extension records (run 0 in ext 0, rest in ext 1)
+            ext1_id, ext2_id = ext_indices[0], ext_indices[1]
+            run0 = [runs[0]]
+            rest_runs = runs[1:]
+            vcn_split = runs[0][1]
+            total_clus = sum(c for _, c in runs)
+
+            al_items.append((0x80, 0, ext1_id))
+            al_items.append((0x80, vcn_split, ext2_id))
+
+            ext1 = self._build_mft_record_shell(
+                rec_idx=ext1_id, flags=flags, base_record_ref=base_ref
+            )
+            d1 = self._make_non_resident_attr(
+                real_size=len(content),
+                runs=run0,
+                initialized_size=initialized_size,
+                start_vcn=0,
+                end_vcn=vcn_split - 1,
+                allocated_size=total_clus * self.cluster_size,
+            )
+            ext1[56 : 56 + len(d1)] = d1
+            struct.pack_into("<I", ext1, 56 + len(d1), 0xFFFFFFFF)
+            result[ext1_id] = bytes(ext1)
+
+            ext2 = self._build_mft_record_shell(
+                rec_idx=ext2_id, flags=flags, base_record_ref=base_ref
+            )
+            d2 = self._make_non_resident_attr(
+                real_size=0,
+                runs=rest_runs,
+                initialized_size=0,
+                start_vcn=vcn_split,
+                end_vcn=total_clus - 1,
+                allocated_size=0,
+            )
+            ext2[56 : 56 + len(d2)] = d2
+            struct.pack_into("<I", ext2, 56 + len(d2), 0xFFFFFFFF)
+            result[ext2_id] = bytes(ext2)
+
+        al_data = self._make_attribute_list_data(al_items)
+        al_attr = self._make_resident_attr(0x20, al_data)
+        base_rec[curr : curr + len(al_attr)] = al_attr
+        curr += len(al_attr)
+
+        fn_data = self._make_file_name_data(
+            parent_idx=parent_idx,
+            name=name,
+            file_size=len(content),
+            is_dir=False,
+            parent_seq=parent_seq,
+        )
+        fn_attr = self._make_resident_attr(0x30, fn_data)
+        base_rec[curr : curr + len(fn_attr)] = fn_attr
+        curr += len(fn_attr)
+
+        struct.pack_into("<I", base_rec, curr, 0xFFFFFFFF)
+        result[rec_idx] = bytes(base_rec)
+        return result
 
     def _create_bitmap_record(self, bitmap_bytes: bytes) -> bytes:
         """Create MFT Record 6 ($Bitmap)."""
@@ -469,22 +678,31 @@ class SyntheticNtfsBuilder:
     def _make_non_resident_attr(
         self,
         real_size: int,
-        first_cluster: int,
-        cluster_count: int,
+        first_cluster: int = 0,
+        cluster_count: int = 0,
+        runs: list[tuple[int, int]] | None = None,
+        initialized_size: int | None = None,
+        start_vcn: int = 0,
+        end_vcn: int | None = None,
+        allocated_size: int | None = None,
     ) -> bytes:
-        """Build non-resident attribute buffer with a single data run."""
-        # Encode data run:
-        # Run length bytes (e.g. 2 bytes) and run offset bytes (e.g. 4 bytes)
-        clus_len_bytes = (cluster_count.bit_length() + 7) // 8 or 1
-        lcn_len_bytes = (first_cluster.bit_length() + 8) // 8 or 1  # +8 for signed bit
-
-        run_hdr = (lcn_len_bytes << 4) | clus_len_bytes
-        run_data = (
-            bytes([run_hdr])
-            + cluster_count.to_bytes(clus_len_bytes, "little", signed=False)
-            + first_cluster.to_bytes(lcn_len_bytes, "little", signed=True)
-            + b"\x00"  # Terminator
-        )
+        """Build non-resident attribute buffer with one or more data runs."""
+        effective_runs = runs if runs else [(first_cluster, cluster_count)]
+        run_buf = bytearray()
+        prev_lcn = 0
+        total_clus = 0
+        for lcn, cnt in effective_runs:
+            total_clus += cnt
+            delta = lcn - prev_lcn
+            prev_lcn = lcn
+            clus_len_bytes = (cnt.bit_length() + 7) // 8 or 1
+            lcn_len_bytes = (abs(delta).bit_length() + 8) // 8 or 1
+            run_hdr = (lcn_len_bytes << 4) | clus_len_bytes
+            run_buf.append(run_hdr)
+            run_buf.extend(cnt.to_bytes(clus_len_bytes, "little", signed=False))
+            run_buf.extend(delta.to_bytes(lcn_len_bytes, "little", signed=True))
+        run_buf.append(0x00)
+        run_data = bytes(run_buf)
 
         hdr_len = 64
         total_len = (hdr_len + len(run_data) + 7) & ~7
@@ -498,14 +716,54 @@ class SyntheticNtfsBuilder:
         struct.pack_into("<H", buf, 12, 0)
         struct.pack_into("<H", buf, 14, 1)
 
-        struct.pack_into("<Q", buf, 16, 0)  # Start VCN
-        struct.pack_into("<Q", buf, 24, max(0, cluster_count - 1))  # End VCN
-        struct.pack_into("<H", buf, 32, hdr_len)  # Run list offset
-        struct.pack_into("<Q", buf, 40, cluster_count * self.cluster_size)  # Alloc size
-        struct.pack_into("<Q", buf, 48, real_size)  # Real size
-        struct.pack_into("<Q", buf, 56, real_size)  # Initialized size
+        eff_end_vcn = end_vcn if end_vcn is not None else max(0, start_vcn + total_clus - 1)
+        eff_alloc = allocated_size if allocated_size is not None else total_clus * self.cluster_size
+        eff_init = real_size if initialized_size is None else initialized_size
+
+        struct.pack_into("<Q", buf, 16, start_vcn)
+        struct.pack_into("<Q", buf, 24, eff_end_vcn)
+        struct.pack_into("<H", buf, 32, hdr_len)
+        struct.pack_into("<Q", buf, 40, eff_alloc)
+        struct.pack_into("<Q", buf, 48, real_size)
+        struct.pack_into("<Q", buf, 56, eff_init)
 
         buf[hdr_len : hdr_len + len(run_data)] = run_data
+        return bytes(buf)
+
+    def _make_standard_info_data(
+        self,
+        creation_time: int = 0,
+        modification_time: int = 0,
+        flags: int = 0,
+    ) -> bytes:
+        """Build 48-byte $STANDARD_INFORMATION (0x10) payload."""
+        buf = bytearray(48)
+        struct.pack_into(
+            "<QQQQI",
+            buf,
+            0,
+            creation_time,
+            modification_time,
+            modification_time,
+            modification_time,
+            flags,
+        )
+        return bytes(buf)
+
+    def _make_attribute_list_data(self, items: list[tuple[int, int, int]]) -> bytes:
+        """Build $ATTRIBUTE_LIST (0x20) payload from (attr_type, start_vcn, mft_rec_idx) tuples."""
+        buf = bytearray()
+        for attr_id, (attr_type, start_vcn, rec_idx) in enumerate(items):
+            entry = bytearray(32)  # 8-byte aligned (>= 26 bytes)
+            struct.pack_into("<I", entry, 0, attr_type)
+            struct.pack_into("<H", entry, 4, 32)
+            entry[6] = 0
+            entry[7] = 26
+            struct.pack_into("<Q", entry, 8, start_vcn)
+            mft_ref = ((1 << 48) | rec_idx) if rec_idx >= 0 else 0
+            struct.pack_into("<Q", entry, 16, mft_ref)
+            struct.pack_into("<H", entry, 24, attr_id)
+            buf.extend(entry)
         return bytes(buf)
 
     def _make_file_name_data(
@@ -514,6 +772,7 @@ class SyntheticNtfsBuilder:
         name: str,
         file_size: int = 0,
         is_dir: bool = False,
+        parent_seq: int = 0,
     ) -> bytes:
         """Build payload of a $FILE_NAME attribute."""
         raw_name = name.encode("utf-16le")
@@ -521,7 +780,7 @@ class SyntheticNtfsBuilder:
         total_len = 66 + len(raw_name)
         buf = bytearray(total_len)
 
-        parent_ref = parent_idx & 0x0000FFFFFFFFFFFF
+        parent_ref = ((parent_seq & 0xFFFF) << 48) | (parent_idx & 0x0000FFFFFFFFFFFF)
         struct.pack_into("<Q", buf, 0, parent_ref)
         struct.pack_into("<Q", buf, 40, file_size)  # Alloc size
         struct.pack_into("<Q", buf, 48, file_size)  # Real size

@@ -1,4 +1,4 @@
-"""Main window application shell with sidebar navigation, page routing, and worker orchestration."""
+"""Main window shell: brand sidebar, animated navigation, page stack and worker orchestration."""
 
 import contextlib
 import logging
@@ -6,21 +6,15 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent, QPixmap
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QCloseEvent, QColor, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressDialog,
     QStackedWidget,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -30,6 +24,7 @@ from recoverx.domain.session import RecoverySession
 from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
 from recoverx.infrastructure.storage.resolver import VolumeIdentityResolver
 from recoverx.presentation.demo import create_demo_fat16_image
+from recoverx.presentation.design import motion
 from recoverx.presentation.dialogs.destination_dialog import RecoveryDestinationDialog
 from recoverx.presentation.dialogs.preview_dialog import FilePreviewDialog
 from recoverx.presentation.pages.dashboard_page import DashboardPage
@@ -39,6 +34,8 @@ from recoverx.presentation.pages.results_page import RecoveryResultsPage
 from recoverx.presentation.pages.scan_config_page import ScanConfigurationPage
 from recoverx.presentation.pages.scan_progress_page import ScanProgressPage
 from recoverx.presentation.pages.settings_page import SettingsPage
+from recoverx.presentation.widgets.core import Banner, StatusDot, ToastHost, make_label, pal, qcolor
+from recoverx.presentation.widgets.nav import BrandMark, NavRail, brand_icon
 from recoverx.presentation.workers import RecoveryWorker, ScanWorker
 from recoverx.services.device_triage_service import DeviceTriageService
 from recoverx.services.report_service import ReportService
@@ -47,13 +44,51 @@ from recoverx.services.session_service import SessionService
 logger = logging.getLogger(__name__)
 
 
-class SidebarItemDelegate(QStyledItemDelegate):
-    """Custom item delegate suppressing Qt default dotted focus rectangle around sidebar items."""
+class Canvas(QWidget):
+    """Window background with a soft ambient glow."""
 
-    def paint(self, painter: Any, option: QStyleOptionViewItem, index: Any) -> None:
-        opt = QStyleOptionViewItem(option)
-        opt.state &= ~QStyle.StateFlag.State_HasFocus
-        super().paint(painter, opt, index)
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        p = pal()
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(p.bg))
+        g = QRadialGradient(
+            QPointF(self.width() * 0.92, -self.height() * 0.05), self.width() * 0.55
+        )
+        g.setColorAt(0.0, qcolor(p.primary, 0.10 if p.is_dark else 0.07))
+        g.setColorAt(1.0, qcolor(p.primary, 0.0))
+        painter.fillRect(self.rect(), g)
+        g2 = QRadialGradient(
+            QPointF(self.width() * 0.25, self.height() * 1.05), self.width() * 0.45
+        )
+        g2.setColorAt(0.0, qcolor(p.accent, 0.05 if p.is_dark else 0.04))
+        g2.setColorAt(1.0, qcolor(p.accent, 0.0))
+        painter.fillRect(self.rect(), g2)
+
+
+class SidebarFrame(QFrame):
+    """Sidebar surface with a hairline right border."""
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        p = pal()
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(p.nav))
+        painter.setPen(QPen(QColor(p.border), 1))
+        painter.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+
+
+class FadeStack(QStackedWidget):
+    """Page stack that plays an entrance animation whenever the page changes."""
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        changed = index != self.currentIndex()
+        super().setCurrentIndex(index)
+        page = self.widget(index)
+        if changed and page is not None:
+            enter = getattr(page, "play_enter", None)
+            if callable(enter):
+                enter()
+            else:
+                motion.enter(page)
 
 
 class MainWindow(QMainWindow):
@@ -86,129 +121,92 @@ class MainWindow(QMainWindow):
         self.active_recovery_worker: RecoveryWorker | None = None
         self._demo_temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
-        self.setWindowTitle("RecoverX - Forensic Removable Storage Data Recovery")
-        self.resize(1100, 720)
-        self.setMinimumSize(950, 600)
+        self.setWindowTitle("RecoverX")
+        self.setWindowIcon(brand_icon())
+        self.resize(1280, 800)
+        self.setMinimumSize(1040, 680)
         self.setAccessibleName("RecoverX Main Window")
 
         self._setup_ui()
         self._connect_signals()
 
     def _setup_ui(self) -> None:
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        root_layout = QVBoxLayout(central_widget)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        central = Canvas()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Demo Mode Warning Banner (Hidden by default; Section 13)
-        self.demo_banner = QFrame()
+        # ----- sidebar
+        sidebar = SidebarFrame()
+        sidebar.setFixedWidth(252)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(0)
+
+        brand = QHBoxLayout()
+        brand.setContentsMargins(20, 24, 20, 18)
+        brand.setSpacing(12)
+        brand.addWidget(BrandMark(38))
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        title = make_label("RecoverX", "h2")
+        names.addWidget(title)
+        names.addWidget(make_label("Read-only data recovery", "caption"))
+        brand.addLayout(names, 1)
+        side.addLayout(brand)
+
+        self.sidebar = NavRail()
+        self.sidebar.add_section("Workspace")
+        self.sidebar.add_item("home", "Dashboard")
+        self.sidebar.add_section("Recovery")
+        self.sidebar.add_item("drive", "Select media")
+        self.sidebar.add_item("sliders", "Scan options")
+        self.sidebar.add_item("activity", "Scan progress")
+        self.sidebar.add_item("folder", "Recovery results")
+        self.sidebar.add_item("chart", "Report")
+        self.sidebar.add_section("System")
+        self.sidebar.add_item("settings", "Settings")
+        self.sidebar.currentRowChanged.connect(self._on_sidebar_row_changed)
+        side.addWidget(self.sidebar, 1)
+
+        foot = QVBoxLayout()
+        foot.setContentsMargins(20, 14, 20, 20)
+        foot.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.engine_dot = StatusDot("ok", pulse=True, size=14)
+        row.addWidget(self.engine_dot)
+        self.engine_lbl = make_label("Engine ready", "h3")
+        row.addWidget(self.engine_lbl, 1)
+        foot.addLayout(row)
+        foot.addWidget(
+            make_label("Source drives are opened read-only.  v0.1.0", "caption", wrap=True)
+        )
+        side.addLayout(foot)
+        root.addWidget(sidebar)
+
+        # ----- main column
+        main = QVBoxLayout()
+        main.setContentsMargins(0, 0, 0, 0)
+        main.setSpacing(0)
+        self.demo_banner = Banner("warn", "alert")
         self.demo_banner.setProperty("class", "DemoBanner")
         self.demo_banner.setAccessibleName("Demo Mode Simulation Banner")
-        demo_layout = QHBoxLayout(self.demo_banner)
-        demo_layout.setContentsMargins(16, 8, 16, 8)
-        demo_lbl = QLabel(
-            "&#9888; <strong>DEMO MODE ACTIVE:</strong> Running in simulated "
-            "synthetic storage mode. Real physical disks are not accessed."
+        self.demo_banner.set_content(
+            "Demo mode is on",
+            "You are working with a synthetic test image. Real disks are not accessed.",
+            "warn",
+            "alert",
         )
-        demo_lbl.setStyleSheet("color: #ffffff; font-weight: 600;")
-        demo_layout.addWidget(demo_lbl)
         self.demo_banner.setVisible(False)
-        root_layout.addWidget(self.demo_banner)
+        banner_wrap = QHBoxLayout()
+        banner_wrap.setContentsMargins(36, 16, 36, 0)
+        banner_wrap.addWidget(self.demo_banner)
+        main.addLayout(banner_wrap)
 
-        # Main Split Body (Sidebar + Pages)
-        body_layout = QHBoxLayout()
-        body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(0)
-
-        # Sidebar Container with Logo Header & Status Footer
-        sidebar_frame = QFrame()
-        sidebar_frame.setObjectName("SidebarContainer")
-        sidebar_frame.setFixedWidth(240)
-        sidebar_layout = QVBoxLayout(sidebar_frame)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0)
-        sidebar_layout.setSpacing(0)
-
-        # 1. Top Logo Header
-        logo_container = QFrame()
-        logo_container.setStyleSheet(
-            "background-color: transparent; border-bottom: 1px solid #1e293b; padding: 18px 16px;"
-        )
-        logo_layout = QHBoxLayout(logo_container)
-        logo_layout.setContentsMargins(0, 0, 0, 0)
-        logo_layout.setSpacing(12)
-
-        logo_icon = QLabel("🛡")
-        logo_icon.setStyleSheet(
-            "font-size: 22px; background: #1e293b; border: 1px solid #334155; "
-            "border-radius: 8px; padding: 6px;"
-        )
-        logo_layout.addWidget(logo_icon)
-
-        title_layout = QVBoxLayout()
-        title_layout.setSpacing(2)
-        app_title = QLabel("<strong>RecoverX</strong>")
-        app_title.setStyleSheet("font-size: 16px; color: #f8fafc;")
-        title_layout.addWidget(app_title)
-
-        app_subtitle = QLabel("Forensic Data Recovery")
-        app_subtitle.setStyleSheet("font-size: 10px; color: #94a3b8; font-weight: 500;")
-        title_layout.addWidget(app_subtitle)
-        logo_layout.addLayout(title_layout)
-        logo_layout.addStretch(1)
-
-        sidebar_layout.addWidget(logo_container)
-
-        # 2. Navigation List
-        self.sidebar = QListWidget()
-        self.sidebar.setObjectName("SidebarList")
-        self.sidebar.setAccessibleName("Sidebar Navigation List")
-        self.sidebar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sidebar.setItemDelegate(SidebarItemDelegate(self.sidebar))
-
-        self._add_sidebar_item("🏠  Dashboard", 0)
-        self._add_sidebar_item("🖴  Select Media", 1)
-        self._add_sidebar_item("⚙  Scan Options", 2)
-        self._add_sidebar_item("⏳  Scan Progress", 3)
-        self._add_sidebar_item("📁  Recovery Results", 4)
-        self._add_sidebar_item("📊  Forensic Report", 5)
-        self._add_sidebar_item("🔧  Settings", 6)
-
-        self.sidebar.currentRowChanged.connect(self._on_sidebar_row_changed)
-        sidebar_layout.addWidget(self.sidebar, stretch=1)
-
-        # 3. Bottom Status Footer
-        footer_container = QFrame()
-        footer_container.setStyleSheet(
-            "background-color: #0b1120; border-top: 1px solid #1e293b; padding: 14px 16px;"
-        )
-        footer_layout = QVBoxLayout(footer_container)
-        footer_layout.setContentsMargins(0, 0, 0, 0)
-        footer_layout.setSpacing(4)
-
-        ver_lbl = QLabel("v0.1.0 • Forensic x64")
-        ver_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
-        footer_layout.addWidget(ver_lbl)
-
-        status_row = QHBoxLayout()
-        status_row.setSpacing(6)
-        dot_lbl = QLabel("●")
-        dot_lbl.setStyleSheet("color: #34d399; font-size: 10px;")
-        status_row.addWidget(dot_lbl)
-
-        engine_lbl = QLabel("Engine Ready")
-        engine_lbl.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
-        status_row.addWidget(engine_lbl)
-        status_row.addStretch(1)
-        footer_layout.addLayout(status_row)
-
-        sidebar_layout.addWidget(footer_container)
-        body_layout.addWidget(sidebar_frame)
-
-        # Stacked Pages
-        self.stack = QStackedWidget()
+        self.stack = FadeStack()
         self.stack.setAccessibleName("Main Content Stack")
-
         self.dashboard_page = DashboardPage(self.session_service)
         self.device_page = DeviceSelectionPage(self.triage_service)
         self.scan_config_page = ScanConfigurationPage()
@@ -216,30 +214,29 @@ class MainWindow(QMainWindow):
         self.results_page = RecoveryResultsPage()
         self.report_page = RecoveryReportPage(self.session_service, self.report_service)
         self.settings_page = SettingsPage()
+        for page in (
+            self.dashboard_page,
+            self.device_page,
+            self.scan_config_page,
+            self.scan_progress_page,
+            self.results_page,
+            self.report_page,
+            self.settings_page,
+        ):
+            self.stack.addWidget(page)
+        main.addWidget(self.stack, 1)
+        root.addLayout(main, 1)
 
-        self.stack.addWidget(self.dashboard_page)  # 0
-        self.stack.addWidget(self.device_page)  # 1
-        self.stack.addWidget(self.scan_config_page)  # 2
-        self.stack.addWidget(self.scan_progress_page)  # 3
-        self.stack.addWidget(self.results_page)  # 4
-        self.stack.addWidget(self.report_page)  # 5
-        self.stack.addWidget(self.settings_page)  # 6
-
-        body_layout.addWidget(self.stack, stretch=1)
-        root_layout.addLayout(body_layout)
-
-        # Status bar
+        self.toasts = ToastHost(central)
         self.status_bar = self.statusBar()
         if self.status_bar:
-            self.status_bar.showMessage("Engine Ready | Forensic Read-Only Active")
-
-        # Initial selection
+            self.status_bar.setSizeGripEnabled(False)
+            self.status_bar.hide()
         self.sidebar.setCurrentRow(0)
 
-    def _add_sidebar_item(self, text: str, index: int) -> None:
-        item = QListWidgetItem(text)
-        item.setData(Qt.ItemDataRole.UserRole, index)
-        self.sidebar.addItem(item)
+    def _set_engine(self, text: str, tone: str, pulse: bool = True) -> None:
+        self.engine_lbl.setText(text)
+        self.engine_dot.set_tone(tone, pulse)
 
     def _on_sidebar_row_changed(self, row: int) -> None:
         if 0 <= row < self.stack.count():
@@ -249,36 +246,32 @@ class MainWindow(QMainWindow):
         self.sidebar.setCurrentRow(page_index)
 
     def _connect_signals(self) -> None:
-        # Dashboard page
         self.dashboard_page.start_recovery_requested.connect(lambda: self._navigate_to(1))
         self.dashboard_page.resume_session_requested.connect(self._on_resume_session)
         self.dashboard_page.create_image_requested.connect(lambda: self._navigate_to(1))
-        self.dashboard_page.view_reports_requested.connect(lambda: self._navigate_to(5))
-
-        # Device selection page
+        self.dashboard_page.view_reports_requested.connect(self._on_open_reports)
         self.device_page.device_selected.connect(self._on_device_selected)
-
-        # Scan config page
         self.scan_config_page.back_requested.connect(lambda: self._navigate_to(1))
         self.scan_config_page.scan_requested.connect(self._on_start_scan)
-
-        # Scan progress page
         self.scan_progress_page.cancel_requested.connect(self._on_cancel_scan)
-
-        # Results page
         self.results_page.preview_requested.connect(self._on_preview_candidate)
         self.results_page.recovery_requested.connect(self._on_recover_candidates)
         self.results_page.report_requested.connect(self._on_view_report)
-
-        # Report page
         self.report_page.back_to_dashboard.connect(self._on_back_to_dashboard)
-
-        # Settings page
         self.settings_page.demo_mode_toggled.connect(self._on_demo_mode_toggled)
+
+    def _on_open_reports(self) -> None:
+        if self.current_session:
+            self._on_view_report()
+        else:
+            self._navigate_to(5)
 
     def _on_device_selected(self, path: str, device: ReadOnlyBlockDevice) -> None:
         self.current_source_path = path
         self.current_device = device
+        for i in (2, 3, 4, 5):
+            self.sidebar.item(i).set_marker(None)
+        self.sidebar.item(1).set_marker("done")
 
         # Create session in SQLite
         session = self.session_service.create_session(
@@ -330,26 +323,28 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)
 
         self.active_scan_worker = worker
-        if self.status_bar:
-            self.status_bar.showMessage("Scan in progress (strictly read-only)...")
+        self._set_engine("Scanning (read-only)", "accent")
         worker.start()
 
     def _on_scan_worker_finished(self) -> None:
         self.active_scan_worker = None
 
     def _on_scan_completed(self, result: Any) -> None:
-        if self.status_bar:
-            self.status_bar.showMessage(
-                f"Scan complete: {len(result.candidates)} candidates discovered."
-            )
-
+        self._set_engine("Engine ready", "ok")
+        self.scan_progress_page.set_running(False)
+        self.sidebar.item(2).set_marker("done")
+        self.sidebar.item(3).set_marker("done")
+        count = len(result.candidates)
+        self.toasts.notify(
+            f"Scan complete: {count:,} candidate{'s' if count != 1 else ''} found.", "ok", "check"
+        )
         self.results_page.set_candidates(result.candidates)
         self.dashboard_page.refresh_sessions()
         self._navigate_to(4)  # Navigate to Results page
 
     def _on_scan_failed(self, error_msg: str) -> None:
-        if self.status_bar:
-            self.status_bar.showMessage("Scan encountered an error.")
+        self._set_engine("Engine ready", "ok")
+        self.scan_progress_page.set_running(False)
         QMessageBox.critical(
             self,
             "Scan Error",
@@ -358,13 +353,10 @@ class MainWindow(QMainWindow):
         self._navigate_to(2)
 
     def _on_scan_cancelled(self) -> None:
-        if self.status_bar:
-            self.status_bar.showMessage("Scan was cancelled safely by user.")
-        QMessageBox.information(
-            self,
-            "Scan Cancelled",
-            "The scan was cleanly stopped. Any candidates discovered prior "
-            "to cancellation are preserved.",
+        self._set_engine("Engine ready", "ok")
+        self.scan_progress_page.set_running(False)
+        self.toasts.notify(
+            "Scan stopped safely. Candidates found so far are kept.", "warn", "pause"
         )
         if self.current_session:
             cands = self.session_service.candidate_repo.get_by_session(
@@ -383,7 +375,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No Device", "No active device loaded for preview.")
             return
 
-        dialog = FilePreviewDialog(candidate, self.current_device, parent=self)
+        dialog = FilePreviewDialog(candidate, self.current_device, parent=self, async_load=True)
         dialog.exec()
 
     def _on_recover_candidates(self, candidate_ids: list[str]) -> None:
@@ -441,11 +433,9 @@ class MainWindow(QMainWindow):
         def on_recovery_done(results: list[Any]) -> None:
             progress_dlg.close()
             self.active_recovery_worker = None
-            success_count = sum(1 for r in results if r.success)
-            QMessageBox.information(
-                self,
-                "Recovery Complete",
-                f"Successfully extracted {success_count} file(s) to:\n{dest_dir}",
+            success_count = sum(1 for r in results if r.is_successful)
+            self.toasts.notify(
+                f"Recovered {success_count} file(s) to {dest_dir}", "ok", "download", ms=6000
             )
             self._on_view_report()
 
@@ -480,8 +470,7 @@ class MainWindow(QMainWindow):
             if not demo_img.exists():
                 create_demo_fat16_image(demo_img)
             self.device_page.load_image(str(demo_img))
-            if self.status_bar:
-                self.status_bar.showMessage("Demo mode active: Synthetic test image loaded.")
+            self.toasts.notify("Demo mode: synthetic test image loaded.", "warn", "alert")
             self._navigate_to(1)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802

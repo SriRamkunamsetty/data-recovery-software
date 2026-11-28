@@ -4,7 +4,6 @@ import logging
 import sys
 from pathlib import Path
 
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
 from recoverx.config import AppConfig
@@ -14,7 +13,9 @@ from recoverx.infrastructure.storage.resolver import (
     VolumeIdentityResolver,
 )
 from recoverx.infrastructure.storage.win32.resolver import WindowsVolumeIdentityResolver
+from recoverx.presentation.design.fonts import configure_fonts
 from recoverx.presentation.main_window import MainWindow
+from recoverx.presentation.pages.settings_page import load_saved_theme
 from recoverx.presentation.theme import apply_theme
 from recoverx.services.device_triage_service import DeviceTriageService
 from recoverx.services.report_service import ReportService
@@ -25,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 def create_application(
     db_path: Path | None = None,
-    theme: str = "dark",
+    theme: str | None = None,
     resolver: VolumeIdentityResolver | None = None,
 ) -> tuple[QApplication, MainWindow]:
     """Initialize and construct the RecoverX desktop application and services."""
@@ -53,10 +54,10 @@ def create_application(
     if not isinstance(app, QApplication):
         app = QApplication(sys.argv)
         app.setApplicationName("RecoverX")
-        app.setOrganizationName("RecoverX Forensic Data Recovery")
+        app.setOrganizationName("RecoverX")
 
-    app.setFont(QFont("Segoe UI", 9))
-    apply_theme(app, theme)
+    configure_fonts(app)
+    apply_theme(app, theme or load_saved_theme() or "dark")
 
     window = MainWindow(
         session_service=session_service,

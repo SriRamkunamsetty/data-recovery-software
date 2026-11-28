@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from recoverx.config import CollisionPolicy
 from recoverx.infrastructure.persistence.db import DatabaseManager
 from recoverx.infrastructure.storage.resolver import FakeVolumeIdentityResolver
 from recoverx.presentation.demo import create_demo_fat16_image
@@ -104,3 +105,46 @@ def test_main_window_scan_workflow(window: MainWindow, tmp_path: Path, qapp: QAp
     assert window.stack.currentIndex() == 5
     assert window.report_page.current_report_data is not None
     assert window.report_page.fingerprint_lbl.text() != "-"
+
+
+def test_main_window_recover_workflow(
+    window: MainWindow, tmp_path: Path, qapp: QApplication
+) -> None:
+    """Test UI recovery flow handles RecoveryResult.is_successful cleanly."""
+    from unittest.mock import patch
+
+    img_path = tmp_path / "test_recover_flow.raw"
+    create_demo_fat16_image(img_path)
+    dest_dir = tmp_path / "recovered_dest"
+    dest_dir.mkdir()
+
+    window.device_page.load_image(str(img_path))
+    assert window.device_page.current_reader is not None
+    window.resolver.register_device_volume(  # type: ignore[attr-defined]
+        window.device_page.current_reader, "SRC_VOL", 1
+    )
+    window.resolver.register_path_volume(dest_dir, "DEST_VOL", 2)  # type: ignore[attr-defined]
+
+    window.device_page.confirm_btn.click()
+    window.scan_config_page.carving_cb.setChecked(False)
+    window.scan_config_page.start_scan_btn.click()
+    if window.active_scan_worker is not None:
+        window.active_scan_worker.wait(5000)
+        qapp.processEvents()
+
+    assert len(window.results_page.all_candidates) >= 1
+    cand_id = window.results_page.all_candidates[0].candidate_id
+
+    with patch("recoverx.presentation.main_window.RecoveryDestinationDialog") as mock_dlg_cls:
+        mock_dlg = mock_dlg_cls.return_value
+        mock_dlg.exec.return_value = mock_dlg_cls.DialogCode.Accepted
+        mock_dlg.selected_destination = dest_dir
+        mock_dlg.selected_policy = CollisionPolicy.RENAME
+        window.results_page.recovery_requested.emit([cand_id])
+
+    if window.active_recovery_worker is not None:
+        window.active_recovery_worker.wait(5000)
+        qapp.processEvents()
+
+    assert window.active_recovery_worker is None
+    assert window.stack.currentIndex() == 5

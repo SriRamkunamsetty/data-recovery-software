@@ -78,6 +78,10 @@ def test_scan_config_page(qapp: QApplication) -> None:
     page = ScanConfigurationPage()
     assert page.accessibleName() == "Scan Configuration Page"
     assert page.carving_warning.isHidden()
+    # Start must stay disabled until a source has been chosen.
+    assert not page.start_scan_btn.isEnabled()
+    page.set_target_info("disk.img (2.0 MiB)")
+    assert page.start_scan_btn.isEnabled()
 
     page.carving_cb.setChecked(True)
     assert not page.carving_warning.isHidden()

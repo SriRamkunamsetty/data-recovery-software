@@ -19,6 +19,7 @@ hidden_imports = collect_submodules("recoverx")
 hidden_imports.extend([
     "PySide6.QtCore",
     "PySide6.QtGui",
+    "PySide6.QtSvg",
     "PySide6.QtWidgets",
     "shiboken6",
     "sqlite3",
@@ -30,6 +31,7 @@ hidden_imports.extend([
 datas = [
     (str(root_dir / "assets" / "icon.png"), "assets"),
     (str(root_dir / "assets" / "icon.ico"), "assets"),
+    (str(root_dir / "assets" / "recoverx-logo.svg"), "assets"),
     (str(root_dir / "LICENSE"), "."),
     (str(root_dir / "docs" / "CAPABILITIES.md"), "docs"),
 ]

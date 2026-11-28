@@ -365,6 +365,23 @@ This document tracks all key technical, architectural, tooling, and dependency d
      - The project owner may select an open-source license (such as GPLv3, AGPLv3, or Apache-2.0) or a proprietary/commercial license upon release.
 
 
+---
+
+## ADR 020: UI redesign: design system, honest data, no dead controls
+
+* **Status:** Accepted
+* **Context:** The previous UI had a global `QWidget { background }` rule that painted a box behind every label, `QLabel.PageTitle`-style selectors that Qt ignores, fixed-size widgets that clipped text, emoji icons, and several screens showing data the engine never produced (fake demo drives presented as real, hard-coded "842 images / 1,428 files" charts and found-so-far counts, static "Verified" audit checkmarks, a "Supported" label on failed triage results, time estimates, "50+ file types" while the registry has 12). Several controls had no behavior (system theme, thumbnails, notifications, Pause, Export List, duplicate Full/Deep scan modes, settings tabs).
+* **Decisions:**
+  1. New `presentation/design/` package (tokens, fonts, icons, QSS builder, motion) and `presentation/widgets/` components that paint from the live palette, so theme switches need no rebuild.
+  2. System fonts only (Segoe UI Variable, then Segoe UI) so text always renders and no font licences are added. Icons are an in-repo SVG set rendered with QtSvg.
+  3. The UI shows only data the engine/services produced. Unknown values display "Unknown". Demo data appears only when Demo mode is on.
+  4. Candidate statuses are not changed in the domain. `PREVIEW_VALIDATED` is displayed as "Structure validated" because validators only walk structure; see `presentation/status_view.py`.
+  5. Controls without behavior were removed (rule 8 of CLAUDE.md). Scan modes are now Quick and Deep, matching the two real flag combinations. Capability labels come from `presentation/capabilities.py` and say "Beta" until independent-tool and real-device validation exists.
+  6. Device enumeration and the physical-device check run off the UI thread (`presentation/async_util.py`). Opening a device (which may trigger UAC) is an explicit "Check device" action.
+  7. Entrance animations use a graphics effect that never changes layout geometry, are removed on the next event-loop tick, and honour `RECOVERX_REDUCE_MOTION=1`.
+* **Known follow-ups (not part of this change):** the elevated-helper pipe still uses a fixed default name and no client authentication; reports do not store per-file recovery results; `docs/CAPABILITIES.md` still says "Supported" for filesystems.
+
+
 
 
 

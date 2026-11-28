@@ -65,6 +65,9 @@ ignore = []
 
 [tool.ruff.lint.per-file-ignores]
 "src/recoverx/infrastructure/storage/win32/constants.py" = ["N801"]
+# Data tables (SVG path data and the QSS stylesheet template) are clearer unwrapped.
+"src/recoverx/presentation/design/icons.py" = ["E501"]
+"src/recoverx/presentation/design/qss.py" = ["E501"]
 
 [tool.ruff.format]
 quote-style = "double"

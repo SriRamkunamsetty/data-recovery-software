@@ -681,6 +681,12 @@ This document tracks milestone progress, verification results, and known issues 
 * **Blockers:**
   * None. Release v1.0.0 ready.
 
+---
+
+## Session: UI redesign (post-M13)
+
+* **Changed:** Complete redesign of `src/recoverx/presentation` (new design system, all seven pages, both dialogs, shell, motion), new `async_util.py`, `device_view.py`, `status_view.py`, `capabilities.py`; `assets/recoverx-logo.svg`; `tests/conftest.py` gained an orderly Qt shutdown fixture; one scan-config test now also asserts Start is disabled until a source is chosen; promoted redesign into main `src/recoverx/presentation/` (fixing `r.is_successful` completion check in `main_window.py`) and updated `packaging/recoverx.spec` (`PySide6.QtSvg`) + `pyproject.toml`.
+
 
 
 

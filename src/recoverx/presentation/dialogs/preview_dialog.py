@@ -8,9 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
-    QFrame,
-    QGridLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
@@ -21,7 +19,21 @@ from PySide6.QtWidgets import (
 
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.infrastructure.storage.base import ReadOnlyBlockDevice
+from recoverx.presentation.async_util import run_async
+from recoverx.presentation.design import icons
+from recoverx.presentation.device_view import format_size
 from recoverx.presentation.preview.sandbox import PreviewResult, PreviewSandbox
+from recoverx.presentation.status_view import status_label, status_tone
+from recoverx.presentation.widgets.core import (
+    Badge,
+    Banner,
+    Button,
+    Card,
+    IconBadge,
+    KeyValueGrid,
+    Skeleton,
+    make_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,43 +55,84 @@ class FilePreviewDialog(QDialog):
         device: ReadOnlyBlockDevice,
         sandbox: PreviewSandbox | None = None,
         parent: Any = None,
+        async_load: bool = False,
     ) -> None:
         super().__init__(parent)
         self.candidate = candidate
         self.device = device
         self.sandbox = sandbox or PreviewSandbox()
+        self._async = async_load
 
         self.setWindowTitle(f"Preview - {candidate.filename}")
         self.setAccessibleName("File Preview Dialog")
         self.setAccessibleDescription(
             f"Preview for candidate file {candidate.filename} at offset {candidate.source_offset}"
         )
-        self.resize(650, 520)
+        self.resize(720, 600)
+        self.setMinimumSize(520, 420)
 
         self._setup_ui()
         self._load_preview()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 24, 26, 20)
+        layout.setSpacing(16)
 
-        # Header info
-        info_label = QLabel(
-            f"<strong>{self.candidate.filename}</strong> &bull; "
-            f"Size: {self.candidate.size_bytes:,} bytes &bull; "
-            f"Status: {self.candidate.status.value}"
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        head.addWidget(IconBadge(icons.file_icon_name(self.candidate.extension), "primary", 44))
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        title = make_label(self.candidate.filename, "h2", wrap=True)
+        title.setAccessibleName("Candidate metadata info")
+        col.addWidget(title)
+        col.addWidget(
+            make_label(
+                f"{format_size(self.candidate.size_bytes)}  ·  offset "
+                f"0x{self.candidate.source_offset:X}",
+                "caption",
+            )
         )
-        info_label.setAccessibleName("Candidate metadata info")
-        layout.addWidget(info_label)
+        head.addLayout(col, 1)
+        head.addWidget(
+            Badge(
+                status_label(self.candidate.status), status_tone(self.candidate.status), dot=True
+            ),
+            0,
+            Qt.AlignmentFlag.AlignTop,
+        )
+        layout.addLayout(head)
 
-        # Content container
+        card = Card(padding=18)
         self.preview_container = QVBoxLayout()
-        layout.addLayout(self.preview_container)
+        self.preview_container.setSpacing(12)
+        card.body.addLayout(self.preview_container)
+        layout.addWidget(card, 1)
+        layout.addWidget(
+            make_label(
+                "Previews are generated in a separate, time-limited process. Recovered "
+                "files are never opened or run.",
+                "caption",
+                wrap=True,
+            )
+        )
 
-        # Dialog buttons
-        self.button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        self.button_box.setAccessibleName("Close preview button")
-        self.button_box.rejected.connect(self.reject)
-        layout.addWidget(self.button_box)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.close_btn = Button("Close", "secondary")
+        self.close_btn.setAccessibleName("Close preview button")
+        self.close_btn.clicked.connect(self.reject)
+        row.addWidget(self.close_btn)
+        layout.addLayout(row)
+
+    def _clear_container(self) -> None:
+        while self.preview_container.count():
+            item = self.preview_container.takeAt(0)
+            w = item.widget() if item else None
+            if w is not None:
+                w.hide()
+                w.deleteLater()
 
     def _load_preview(self) -> None:
         ext = self.candidate.extension.lower()
@@ -105,9 +158,24 @@ class FilePreviewDialog(QDialog):
             self._show_failure_message(f"Preview failed: Read error ({exc})")
             return
 
-        # Execute preview generation in sandboxed subprocess
-        result: PreviewResult = self.sandbox.generate_preview(data, ext)
+        if self._async:
+            self.preview_container.addWidget(Skeleton(120))
+            run_async(
+                self,
+                lambda: self.sandbox.generate_preview(data, ext),
+                lambda result, error: self._on_preview_ready(ext, result, error),
+            )
+        else:
+            self._render(ext, self.sandbox.generate_preview(data, ext))
 
+    def _on_preview_ready(self, ext: str, result: Any, error: Exception | None) -> None:
+        self._clear_container()
+        if error is not None or result is None:
+            self._show_failure_message(f"Unverified: {error or 'Preview did not complete'}")
+            return
+        self._render(ext, result)
+
+    def _render(self, ext: str, result: PreviewResult) -> None:
         if not result.success or result.preview_type == "error":
             self._show_failure_message(
                 f"Unverified: {result.error or 'Failed to decode file structure'}"
@@ -123,22 +191,21 @@ class FilePreviewDialog(QDialog):
                     img_label = QLabel()
                     img_label.setAccessibleName(f"Image preview of {self.candidate.filename}")
                     img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    scaled = pixmap.scaled(
-                        580,
-                        360,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
+                    img_label.setPixmap(
+                        pixmap.scaled(
+                            620,
+                            380,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
                     )
-                    img_label.setPixmap(scaled)
                     self.preview_container.addWidget(img_label)
-
                     w = result.metadata.get("width", pixmap.width())
                     h = result.metadata.get("height", pixmap.height())
                     fmt = result.metadata.get("format", ext.upper())
-                    dim_label = QLabel(f"Dimensions: {w} &times; {h} px &bull; Format: {fmt}")
-                    dim_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    dim_label.setStyleSheet("color: #64748b; font-size: 11px;")
-                    self.preview_container.addWidget(dim_label)
+                    dim = make_label(f"{w} \u00d7 {h} px  ·  {fmt}", "caption")
+                    dim.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.preview_container.addWidget(dim)
                     return
             except Exception as exc:
                 logger.warning("Error rendering base64 image pixmap: %s", exc)
@@ -149,60 +216,39 @@ class FilePreviewDialog(QDialog):
             text_edit.setAccessibleName(f"Text preview of {self.candidate.filename}")
             text_edit.setReadOnly(True)
             text_edit.setPlainText(result.content)
+            text_edit.setMinimumHeight(260)
             self.preview_container.addWidget(text_edit)
             return
 
         # 3. Render Archive Listing (ZIP / OOXML)
         if result.preview_type == "archive":
-            card = QFrame()
-            card.setStyleSheet(
-                "background-color: #f8fafc; border: 1px solid #e2e8f0; "
-                "border-radius: 6px; padding: 8px;"
-            )
-            card_layout = QVBoxLayout(card)
-
             doc_type = result.metadata.get("document_type", "Archive")
             total = result.metadata.get("total_entries", 0)
             zip_slip = result.metadata.get("zip_slip_risk", "None")
-
-            status_text = (
-                f"<strong>Type:</strong> {doc_type} &bull; <strong>Entries:</strong> {total}"
-            )
+            self.preview_container.addWidget(make_label(f"{doc_type}  ·  {total} entries", "h3"))
             if zip_slip != "None":
-                status_text += (
-                    f" &bull; <span style='color: #dc2626; font-weight: bold;'>"
-                    f"Security Risk: {zip_slip}</span>"
-                )
-            card_layout.addWidget(QLabel(status_text))
-
+                warn = Banner("bad", "alert")
+                warn.set_content("Security risk in archive", str(zip_slip), "bad", "alert")
+                self.preview_container.addWidget(warn)
             if result.entries:
                 table = QTableWidget(len(result.entries), 2)
-                table.setHorizontalHeaderLabels(["Filename", "Uncompressed Size"])
+                table.setHorizontalHeaderLabels(["FILENAME", "UNCOMPRESSED SIZE"])
+                table.verticalHeader().setVisible(False)
+                table.setShowGrid(False)
+                table.setMinimumHeight(240)
                 table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
                 for r, item in enumerate(result.entries):
                     table.setItem(r, 0, QTableWidgetItem(str(item.get("name", ""))))
                     table.setItem(r, 1, QTableWidgetItem(f"{item.get('size', 0):,} B"))
-                card_layout.addWidget(table)
-
-            self.preview_container.addWidget(card)
+                self.preview_container.addWidget(table)
             return
 
-        # 4. Render Multimedia / Database Metadata Cards
+        # 4. Render Multimedia / Database Metadata
         if result.metadata:
-            meta_frame = QFrame()
-            meta_frame.setStyleSheet(
-                "background-color: #f8fafc; border: 1px solid #e2e8f0; "
-                "border-radius: 6px; padding: 12px;"
-            )
-            grid = QGridLayout(meta_frame)
-
-            for row, (k, v) in enumerate(result.metadata.items()):
-                label_key = QLabel(f"<strong>{k.replace('_', ' ').title()}:</strong>")
-                label_val = QLabel(str(v))
-                grid.addWidget(label_key, row, 0)
-                grid.addWidget(label_val, row, 1)
-
-            self.preview_container.addWidget(meta_frame)
+            grid = KeyValueGrid(2)
+            for k, v in result.metadata.items():
+                grid.add(k.replace("_", " ").title(), str(v))
+            self.preview_container.addWidget(grid)
             return
 
         # Generic fallback
@@ -210,24 +256,17 @@ class FilePreviewDialog(QDialog):
             f"Binary format ({ext or 'unknown'}).\n"
             f"Source Offset: 0x{self.candidate.source_offset:X}\n"
             f"Size: {self.candidate.size_bytes:,} bytes\n"
-            f"Status: {self.candidate.status.value}"
+            f"Status: {status_label(self.candidate.status)}"
         )
 
     def _show_failure_message(self, message: str) -> None:
         """Display safe failure alert without crashing or hanging."""
-        fail_label = QLabel(f"<strong>Notice:</strong> {message}")
-        fail_label.setAccessibleName("Preview failure notice")
-        fail_label.setWordWrap(True)
-        fail_label.setStyleSheet(
-            "background-color: #fee2e2; color: #991b1b; padding: 16px; border-radius: 6px;"
-        )
-        self.preview_container.addWidget(fail_label)
+        banner = Banner("warn", "alert")
+        banner.set_content("Preview not available", message, "warn", "alert")
+        banner.setAccessibleName("Preview failure notice")
+        self.preview_container.addWidget(banner)
 
     def _show_text_message(self, message: str) -> None:
-        label = QLabel(message)
+        label = make_label(message, "body", wrap=True, selectable=True)
         label.setAccessibleName("Preview information text")
-        label.setWordWrap(True)
-        label.setStyleSheet(
-            "background-color: #f1f5f9; color: #334155; padding: 16px; border-radius: 6px;"
-        )
         self.preview_container.addWidget(label)

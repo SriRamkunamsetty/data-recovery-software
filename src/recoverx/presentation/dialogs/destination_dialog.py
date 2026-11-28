@@ -7,13 +7,9 @@ from typing import Any
 
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
-    QGroupBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
-    QPushButton,
     QRadioButton,
     QVBoxLayout,
 )
@@ -24,6 +20,8 @@ from recoverx.infrastructure.storage.resolver import (
     DestinationOnSourceError,
     VolumeIdentityResolver,
 )
+from recoverx.presentation.device_view import format_size
+from recoverx.presentation.widgets.core import Banner, Button, IconBadge, make_label
 
 logger = logging.getLogger(__name__)
 
@@ -57,93 +55,98 @@ class RecoveryDestinationDialog(QDialog):
         self.setAccessibleDescription(
             "Dialog to select and verify a safe destination directory on a separate storage medium"
         )
-        self.resize(550, 420)
+        self.resize(600, 640)
+        self.setMinimumWidth(520)
 
         self._setup_ui()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 26, 28, 22)
+        layout.setSpacing(16)
 
-        # Overview notice
-        summary_text = (
-            f"Ready to extract <strong>{self.total_files} file(s)</strong> "
-            f"({self.total_bytes:,} bytes total)."
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        head.addWidget(IconBadge("download", "primary", 44))
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        col.addWidget(make_label("Choose a recovery destination", "h2"))
+        self.summary_label = make_label(
+            f"Ready to recover {self.total_files:,} file(s), "
+            f"{format_size(self.total_bytes)} in total.",
+            "body",
+            wrap=True,
         )
-        summary_label = QLabel(summary_text)
-        summary_label.setAccessibleName("Recovery file count summary")
-        layout.addWidget(summary_label)
+        self.summary_label.setAccessibleName("Recovery file count summary")
+        col.addWidget(self.summary_label)
+        head.addLayout(col, 1)
+        layout.addLayout(head)
 
-        # Safety rule banner
-        safety_notice = QLabel(
-            "<strong>Forensic Safety Guarantee:</strong> Destination must reside on a completely "
-            "separate physical disk or volume to prevent overwriting "
-            "unrecovered data on the source."
+        safety = Banner("primary", "shield")
+        safety.set_content(
+            "The destination must be on a different physical disk",
+            "Saving recovered files onto the source could overwrite the data you are "
+            "trying to recover. "
+            "RecoverX refuses any destination it cannot prove is separate.",
+            "primary",
+            "shield",
         )
-        safety_notice.setWordWrap(True)
-        safety_notice.setStyleSheet(
-            "background-color: #eff6ff; border-left: 4px solid #3b82f6; "
-            "padding: 10px; border-radius: 4px; color: #1e3a8a;"
-        )
-        safety_notice.setAccessibleName("Destination separation safety notice")
-        layout.addWidget(safety_notice)
+        safety.setAccessibleName("Destination separation safety notice")
+        layout.addWidget(safety)
 
-        # Path selection box
-        layout.addWidget(QLabel("<strong>Destination Directory:</strong>"))
+        layout.addWidget(make_label("Destination folder", "h3"))
         path_layout = QHBoxLayout()
+        path_layout.setSpacing(10)
         self.path_edit = QLineEdit()
         self.path_edit.setAccessibleName("Destination directory path input")
-        self.path_edit.setPlaceholderText("Select a folder on a separate drive...")
+        self.path_edit.setPlaceholderText("Select a folder on a separate drive…")
         self.path_edit.textChanged.connect(self._validate_destination)
-        path_layout.addWidget(self.path_edit)
-
-        self.browse_btn = QPushButton("Browse...")
+        path_layout.addWidget(self.path_edit, 1)
+        self.browse_btn = Button("Browse…", "secondary", "folder-open")
         self.browse_btn.setAccessibleName("Browse destination directory button")
         self.browse_btn.clicked.connect(self._browse_directory)
         path_layout.addWidget(self.browse_btn)
         layout.addLayout(path_layout)
 
-        # Verification feedback label
-        self.status_label = QLabel("Please choose a destination directory.")
+        self.status_banner = Banner("accent", "info")
+        self.status_label = self.status_banner.message_lbl
+        self.status_banner.set_content(
+            "Destination check", "Please choose a destination directory.", "accent", "info"
+        )
         self.status_label.setAccessibleName("Destination verification status message")
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet("padding: 8px; border-radius: 4px; color: #64748b;")
-        layout.addWidget(self.status_label)
+        layout.addWidget(self.status_banner)
 
-        # Collision Policy Group
-        policy_group = QGroupBox("File Name Collision Policy")
-        policy_group.setAccessibleName("Collision policy options group")
-        policy_layout = QVBoxLayout(policy_group)
-
-        self.rename_radio = QRadioButton("Rename automatically with (1), (2) [Recommended]")
+        layout.addWidget(make_label("If a file name already exists", "h3"))
+        self.rename_radio = QRadioButton(
+            "Rename the new file automatically: (1), (2)…  (recommended)"
+        )
         self.rename_radio.setAccessibleName("Rename collision policy radio button")
         self.rename_radio.setChecked(True)
-        policy_layout.addWidget(self.rename_radio)
-
-        self.skip_radio = QRadioButton("Skip existing files without overwriting")
+        self.skip_radio = QRadioButton("Skip the existing file without overwriting")
         self.skip_radio.setAccessibleName("Skip collision policy radio button")
-        policy_layout.addWidget(self.skip_radio)
-
-        self.fail_radio = QRadioButton("Fail immediately if any file collision occurs")
+        self.fail_radio = QRadioButton("Stop immediately if any name collides")
         self.fail_radio.setAccessibleName("Fail collision policy radio button")
-        policy_layout.addWidget(self.fail_radio)
+        for r in (self.rename_radio, self.skip_radio, self.fail_radio):
+            layout.addWidget(r)
+        layout.addWidget(make_label("Existing files are never overwritten.", "caption"))
 
-        layout.addWidget(policy_group)
+        layout.addStretch(1)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(10)
+        buttons.addStretch(1)
+        self.cancel_btn = Button("Cancel", "secondary")
+        self.cancel_btn.setAccessibleName("Cancel recovery button")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.ok_btn = Button("Start recovery", "primary", "play")
+        self.ok_btn.setAccessibleName("Confirm start recovery button")
+        self.ok_btn.setEnabled(False)
+        self.ok_btn.clicked.connect(self._on_confirm)
+        buttons.addWidget(self.cancel_btn)
+        buttons.addWidget(self.ok_btn)
+        layout.addLayout(buttons)
 
-        # Dialog buttons
-        self.button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self.button_box.button(QDialogButtonBox.StandardButton.Ok).setText("Start Recovery")
-        self.button_box.button(QDialogButtonBox.StandardButton.Ok).setAccessibleName(
-            "Confirm start recovery button"
-        )
-        self.button_box.button(QDialogButtonBox.StandardButton.Cancel).setAccessibleName(
-            "Cancel recovery button"
-        )
-        self.button_box.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
-        self.button_box.accepted.connect(self._on_confirm)
-        self.button_box.rejected.connect(self.reject)
-        layout.addWidget(self.button_box)
+    def _set_status(self, title: str, text: str, tone: str, icon: str) -> None:
+        self.status_banner.set_content(title, text, tone, icon)
 
     def _browse_directory(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Recovery Destination Directory")
@@ -152,12 +155,12 @@ class RecoveryDestinationDialog(QDialog):
 
     def _validate_destination(self) -> None:
         raw_path = self.path_edit.text().strip()
-        ok_btn = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
 
         if not raw_path:
-            self.status_label.setText("Please choose a destination directory.")
-            self.status_label.setStyleSheet("color: #64748b; padding: 8px;")
-            ok_btn.setEnabled(False)
+            self._set_status(
+                "Destination check", "Please choose a destination directory.", "accent", "info"
+            )
+            self.ok_btn.setEnabled(False)
             return
 
         dest_path = Path(raw_path)
@@ -169,45 +172,41 @@ class RecoveryDestinationDialog(QDialog):
                 role="destination directory",
             )
 
-            # Check free space
             free_bytes = 0
             probe_dir = dest_path if dest_path.exists() else dest_path.parent
             if probe_dir.exists():
                 free_bytes = shutil.disk_usage(str(probe_dir)).free
 
             if free_bytes > 0 and free_bytes < self.total_bytes:
-                self.status_label.setText(
-                    f"Warning: Destination has only {free_bytes:,} bytes free; "
-                    f"recovery requires {self.total_bytes:,} bytes."
-                )
-                self.status_label.setStyleSheet(
-                    "background-color: #fefce8; color: #854d0e; padding: 8px; border-radius: 4px;"
+                self._set_status(
+                    "Not enough free space",
+                    f"Warning: Destination has only {format_size(free_bytes)} free; "
+                    f"recovery requires {format_size(self.total_bytes)}.",
+                    "warn",
+                    "alert",
                 )
             else:
-                self.status_label.setText(
-                    "Verified: Destination resides on a confirmed separate volume."
+                self._set_status(
+                    "Separate disk confirmed",
+                    "Verified: Destination resides on a confirmed separate volume.",
+                    "ok",
+                    "check",
                 )
-                self.status_label.setStyleSheet(
-                    "background-color: #dcfce7; color: #166534; padding: 8px; border-radius: 4px;"
-                )
-
-            ok_btn.setEnabled(True)
+            self.ok_btn.setEnabled(True)
 
         except DestinationOnSourceError as exc:
-            self.status_label.setText(
-                f"Refused: Destination is on the same volume or physical disk as source! ({exc})"
+            self._set_status(
+                "Destination refused",
+                f"Refused: Destination is on the same volume or physical disk as source! ({exc})",
+                "bad",
+                "x",
             )
-            self.status_label.setStyleSheet(
-                "background-color: #fee2e2; color: #991b1b; "
-                "padding: 8px; border-radius: 4px; font-weight: 600;"
-            )
-            ok_btn.setEnabled(False)
+            self.ok_btn.setEnabled(False)
         except Exception as exc:
-            self.status_label.setText(f"Separation check error: {exc}")
-            self.status_label.setStyleSheet(
-                "background-color: #fee2e2; color: #991b1b; padding: 8px; border-radius: 4px;"
+            self._set_status(
+                "Could not verify separation", f"Separation check error: {exc}", "bad", "alert"
             )
-            ok_btn.setEnabled(False)
+            self.ok_btn.setEnabled(False)
 
     def _on_confirm(self) -> None:
         self.selected_destination = Path(self.path_edit.text().strip())

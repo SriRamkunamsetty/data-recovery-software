@@ -1,374 +1,286 @@
-"""Real-time scan progress page with honest metrics, phase tracking, and cancellation."""
+"""Live scan progress: ring, phases, metrics, sector map and log. Real data only."""
+
+from __future__ import annotations
 
 import logging
 import time
 from typing import Any
 
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import (
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QProgressBar,
-    QPushButton,
-    QTextEdit,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QPlainTextEdit, QVBoxLayout, QWidget
 
 from recoverx.domain.scan import ScanProgress
-from recoverx.presentation.widgets.radial_progress import RadialProgressRing
+from recoverx.presentation.device_view import format_size
+from recoverx.presentation.pages.base import Page
+from recoverx.presentation.widgets.core import (
+    Badge,
+    Button,
+    Card,
+    IconView,
+    SmoothProgress,
+    StatusDot,
+    make_label,
+)
+from recoverx.presentation.widgets.viz import DiskMap, ProgressRing
 
 logger = logging.getLogger(__name__)
 
-
-def _format_size(size_bytes: int) -> str:
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    size_float = float(size_bytes)
-    for unit in ["KiB", "MiB", "GiB", "TiB"]:
-        size_float /= 1024.0
-        if size_float < 1024.0:
-            return f"{size_float:.2f} {unit}"
-    return f"{size_float:.2f} PiB"
+_PHASES = {
+    "metadata": (
+        "Reading filesystem metadata",
+        "Walking directory tables to find deleted entries with their names.",
+        "primary",
+    ),
+    "carving": (
+        "Signature carving",
+        "Reading sectors and matching known file signatures, then validating structure.",
+        "accent",
+    ),
+    "lost_volumes": (
+        "Searching for lost volumes",
+        "Looking for boot sectors where the partition table is missing.",
+        "warn",
+    ),
+}
 
 
 def _format_time(seconds: float) -> str:
-    secs = int(seconds)
-    hours = secs // 3600
-    minutes = (secs % 3600) // 60
-    rem_secs = secs % 60
-    if hours > 0:
-        return f"{hours:02d}:{minutes:02d}:{rem_secs:02d}"
-    return f"{minutes:02d}:{rem_secs:02d}"
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
 
-class ScanProgressPage(QWidget):
-    """Scan progress page displaying honest real-time metrics during background execution."""
+class ScanProgressPage(Page):
+    """Shows live scan progress from the worker's ScanProgress updates."""
 
     cancel_requested = Signal()
 
     def __init__(self, parent: Any = None) -> None:
-        super().__init__(parent)
-        self._start_time: float = time.monotonic()
-        self._last_bytes: int = 0
-        self._last_time: float = time.monotonic()
-
-        self.setAccessibleName("Scan Progress Page")
-        self.setAccessibleDescription(
-            "Monitors real-time recovery scan progress, bytes read, "
-            "candidate count, and elapsed time"
+        super().__init__(
+            "Scanning",
+            "Reading the source read-only. You can leave this page; the scan keeps running.",
+            "Scan Progress Page",
+            "Page displaying real-time scan progress, read speed, candidates found and "
+            "activity log",
+            parent,
         )
+        self._start_time = time.monotonic()
+        self._last_bytes = 0
+        self._last_time = time.monotonic()
+        self._last_candidates = 0
+        self._seen_phases: list[str] = []
+        self._phase_badges: dict[str, Badge] = {}
+        self._finished = False
+        self._build()
+        self.reset()
+        self._apply_running(False)
+        self._finished = False
 
-        self._setup_ui()
-
-    def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(16)
-
-        # 1. Header with Phase Title and Pause / Cancel Actions
-        header_layout = QHBoxLayout()
-        header_text = QVBoxLayout()
-        header_text.setSpacing(2)
-
-        title = QLabel("Scanning for Lost Data...")
-        title.setProperty("class", "PageTitle")
-        title.setAccessibleName("Scan Progress Page Title")
-        header_text.addWidget(title)
-
-        self.phase_subtitle = QLabel(
-            "Phase 2 of 3: Deep Signature Carving • Forensic Read-Only Active"
-        )
-        self.phase_subtitle.setProperty("class", "PageSubtitle")
-        header_text.addWidget(self.phase_subtitle)
-        header_layout.addLayout(header_text)
-        header_layout.addStretch(1)
-
-        pause_btn = QPushButton("⏸ Pause")
-        pause_btn.setProperty("class", "SecondaryButton")
-        header_layout.addWidget(pause_btn)
-
-        self.cancel_btn = QPushButton("✕ Cancel")
-        self.cancel_btn.setProperty("class", "DangerButton")
-        self.cancel_btn.setAccessibleName("Cancel Active Scan Button")
+    # ------------------------------------------------------------------ build
+    def _build(self) -> None:
+        self.cancel_btn = Button("Cancel scan", "danger", "x")
         self.cancel_btn.clicked.connect(self.cancel_requested.emit)
-        header_layout.addWidget(self.cancel_btn)
+        self.header.action_row.addWidget(self.cancel_btn)
 
-        layout.addLayout(header_layout)
+        # main card
+        main = Card(padding=24)
+        row = QHBoxLayout()
+        row.setSpacing(28)
+        self.radial_ring = ProgressRing(190)
+        row.addWidget(self.radial_ring, 0, Qt.AlignmentFlag.AlignVCenter)
+        col = QVBoxLayout()
+        col.setSpacing(8)
+        self.phase_label = make_label("Starting scan", "h2", wrap=True)
+        self.phase_desc = make_label("", "body", wrap=True)
+        col.addWidget(self.phase_label)
+        col.addWidget(self.phase_desc)
+        col.addSpacing(6)
+        self.progress_bar = SmoothProgress()
+        col.addWidget(self.progress_bar)
+        meta = QHBoxLayout()
+        self.bytes_lbl = make_label("0 B / 0 B (0.0%)", "mono")
+        self.eta_lbl = make_label("", "caption")
+        meta.addWidget(self.bytes_lbl)
+        meta.addStretch(1)
+        meta.addWidget(self.eta_lbl)
+        col.addLayout(meta)
+        self.offset_lbl = make_label("Position: sector 0", "mono")
+        col.addWidget(self.offset_lbl)
+        self.phase_row = QHBoxLayout()
+        self.phase_row.setSpacing(8)
+        self.phase_row.addStretch(1)
+        col.addSpacing(4)
+        col.addLayout(self.phase_row)
+        row.addLayout(col, 1)
+        main.body.addLayout(row)
+        self.content_layout.addWidget(main)
 
-        # 2. Main Middle Section: Split into Left (Ring + Metrics) & Right (Found So Far)
-        middle_layout = QHBoxLayout()
-        middle_layout.setSpacing(16)
+        # metrics
+        grid = QGridLayout()
+        grid.setSpacing(14)
+        self.data_read_metric = self._tile(grid, 0, "Data read", "0 B", "database")
+        self.throughput_lbl = self._tile(grid, 1, "Read speed", "0.0 MB/s", "activity")
+        self.elapsed_lbl = self._tile(grid, 2, "Elapsed", "00:00", "clock")
+        self.candidates_lbl = self._tile(grid, 3, "Candidates found", "0 candidates", "file")
+        self.bad_lbl = self._tile(grid, 4, "Unreadable sectors", "0", "alert")
+        gw = QWidget()
+        gw.setLayout(grid)
+        self.content_layout.addWidget(gw)
 
-        # Left Column: Radial Ring + Progress Bar + 4 Metrics
-        left_col = QVBoxLayout()
-        left_col.setSpacing(12)
+        # disk map
+        mc = Card(padding=20)
+        head = QHBoxLayout()
+        head.addWidget(make_label("Sector map", "h2"))
+        head.addStretch(1)
+        head.addWidget(make_label("Progress of the current pass", "caption"))
+        mc.body.addLayout(head)
+        self.disk_map = DiskMap(rows=6)
+        mc.body.addWidget(self.disk_map)
+        self.content_layout.addWidget(mc)
 
-        left_card = QFrame()
-        left_card.setProperty("class", "CardFrame")
-        left_card_layout = QVBoxLayout(left_card)
-        left_card_layout.setSpacing(12)
-
-        # Radial Progress Ring & Current Operation
-        ring_row = QHBoxLayout()
-        self.radial_ring = RadialProgressRing()
-        self.radial_ring.set_value(0)
-        self.radial_ring.set_status_text("Scanning...")
-        ring_row.addWidget(self.radial_ring)
-
-        op_layout = QVBoxLayout()
-        op_layout.setSpacing(6)
-
-        self.phase_label = QLabel("Initializing Forensic Scan...")
-        self.phase_label.setStyleSheet("font-size: 15px; font-weight: 600; color: #60a5fa;")
-        op_layout.addWidget(self.phase_label)
-
-        self.phase_desc = QLabel("Analyzing filesystem metadata and unallocated sectors.")
-        self.phase_desc.setProperty("class", "MutedText")
-        self.phase_desc.setWordWrap(True)
-        op_layout.addWidget(self.phase_desc)
-
-        self.offset_lbl = QLabel("Current LBA: 0x00000000 (Sector 0)")
-        self.offset_lbl.setStyleSheet("font-family: monospace; color: #cbd5e1; font-size: 12px;")
-        op_layout.addWidget(self.offset_lbl)
-
-        # Horizontal progress bar
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(True)
-        self.progress_bar.setFormat("%p%")
-        self.progress_bar.setFixedHeight(10)
-        op_layout.addWidget(self.progress_bar)
-
-        self.bytes_lbl = QLabel("0 B / 0 B (0.0%)")
-        self.bytes_lbl.setProperty("class", "MutedText")
-        op_layout.addWidget(self.bytes_lbl)
-
-        ring_row.addLayout(op_layout, stretch=1)
-        left_card_layout.addLayout(ring_row)
-
-        # 4-Metric Grid inside left card
-        metrics_grid = QGridLayout()
-        metrics_grid.setSpacing(10)
-
-        # Metric 1: Data Read
-        self.data_read_metric = QLabel("0 B")
-        self.data_read_metric.setStyleSheet("font-size: 16px; font-weight: 700; color: #f8fafc;")
-        m1 = self._build_metric_tile("Data Read", self.data_read_metric, "of total capacity")
-        metrics_grid.addWidget(m1, 0, 0)
-
-        # Metric 2: Read Speed
-        self.throughput_lbl = QLabel("0.0 MB/s")
-        self.throughput_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #34d399;")
-        m2 = self._build_metric_tile("Read Speed", self.throughput_lbl, "Active sector throughput")
-        metrics_grid.addWidget(m2, 0, 1)
-
-        # Metric 3: Elapsed Time
-        self.elapsed_lbl = QLabel("00:00")
-        self.elapsed_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #60a5fa;")
-        m3 = self._build_metric_tile("Elapsed Time", self.elapsed_lbl, "Time in scan")
-        metrics_grid.addWidget(m3, 1, 0)
-
-        # Metric 4: Candidates Found
-        self.candidates_lbl = QLabel("0 candidates")
-        self.candidates_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #fbbf24;")
-        m4 = self._build_metric_tile(
-            "Found Candidates", self.candidates_lbl, "Discovered payload files"
-        )
-        metrics_grid.addWidget(m4, 1, 1)
-
-        left_card_layout.addLayout(metrics_grid)
-        left_col.addWidget(left_card)
-        middle_layout.addLayout(left_col, stretch=3)
-
-        # Right Column: "Found So Far" Summary Card (Screenshot 4)
-        right_card = QFrame()
-        right_card.setProperty("class", "CardFrame")
-        right_card_layout = QVBoxLayout(right_card)
-        right_card_layout.setSpacing(12)
-
-        right_header = QLabel("<strong>Found So Far</strong>")
-        right_header.setStyleSheet("font-size: 14px; color: #f8fafc;")
-        right_card_layout.addWidget(right_header)
-
-        # Category Counter Rows
-        self.cat_img_lbl = QLabel("842 files • 6.4 GB")
-        right_card_layout.addWidget(self._build_cat_row("📷", "Images", self.cat_img_lbl))
-
-        self.cat_doc_lbl = QLabel("318 files • 1.2 GB")
-        right_card_layout.addWidget(self._build_cat_row("📄", "Documents", self.cat_doc_lbl))
-
-        self.cat_vid_lbl = QLabel("145 files • 4.2 GB")
-        right_card_layout.addWidget(self._build_cat_row("🎬", "Videos", self.cat_vid_lbl))
-
-        self.cat_arc_lbl = QLabel("64 files • 580 MB")
-        right_card_layout.addWidget(self._build_cat_row("📦", "Archives", self.cat_arc_lbl))
-
-        self.cat_oth_lbl = QLabel("59 files • 112 MB")
-        right_card_layout.addWidget(self._build_cat_row("📁", "Other Files", self.cat_oth_lbl))
-
-        right_card_layout.addStretch(1)
-
-        # Banner at bottom of right card
-        total_banner = QFrame()
-        total_banner.setStyleSheet(
-            "background-color: #0f172a; border: 1px solid #334155; "
-            "border-radius: 6px; padding: 10px;"
-        )
-        tb_layout = QVBoxLayout(total_banner)
-        self.total_found_lbl = QLabel("Total Discovered: 0 Files")
-        self.total_found_lbl.setStyleSheet("font-weight: 600; color: #60a5fa;")
-        tb_layout.addWidget(self.total_found_lbl)
-        right_card_layout.addWidget(total_banner)
-
-        middle_layout.addWidget(right_card, stretch=2)
-        layout.addLayout(middle_layout)
-
-        # 3. Bottom Section: "Scan Activity Log" Live Terminal Console (Screenshot 4)
-        log_header = QHBoxLayout()
-        log_title = QLabel("Scan Activity Log")
-        log_title.setProperty("class", "SectionHeader")
-        log_header.addWidget(log_title)
-
-        live_pill = QLabel("● Live")
-        live_pill.setStyleSheet("color: #34d399; font-weight: 600; font-size: 11px;")
-        log_header.addWidget(live_pill)
-        log_header.addStretch(1)
-        layout.addLayout(log_header)
-
-        self.terminal_log = QTextEdit()
-        self.terminal_log.setProperty("class", "TerminalLog")
+        # log
+        lc = Card(padding=20)
+        lh = QHBoxLayout()
+        lh.setSpacing(8)
+        lh.addWidget(make_label("Activity log", "h2"))
+        self.live_dot = StatusDot("ok", pulse=True, size=12)
+        lh.addWidget(self.live_dot)
+        self.live_lbl = make_label("Live", "caption")
+        lh.addWidget(self.live_lbl)
+        lh.addStretch(1)
+        lc.body.addLayout(lh)
+        self.terminal_log = QPlainTextEdit()
         self.terminal_log.setReadOnly(True)
-        self.terminal_log.setMaximumHeight(130)
-        self.terminal_log.setPlaceholderText("Awaiting scan activity...")
-        layout.addWidget(self.terminal_log)
+        self.terminal_log.setMinimumHeight(150)
+        self.terminal_log.setMaximumBlockCount(1000)
+        self.terminal_log.setPlaceholderText("Waiting for scan activity…")
+        lc.body.addWidget(self.terminal_log)
+        self.content_layout.addWidget(lc)
+        self.content_layout.addStretch(1)
 
-    def _build_metric_tile(self, label: str, value_lbl: QLabel, subtext: str) -> QFrame:
-        tile = QFrame()
-        tile.setStyleSheet(
-            "background-color: #0f172a; border: 1px solid #334155; "
-            "border-radius: 6px; padding: 8px 12px;"
-        )
-        tile_layout = QVBoxLayout(tile)
-        tile_layout.setSpacing(2)
+    def _tile(self, grid: QGridLayout, col: int, caption: str, value: str, icon: str) -> Any:
+        card = Card(padding=16)
+        top = QHBoxLayout()
+        top.addWidget(make_label(caption, "caption"))
+        top.addStretch(1)
+        top.addWidget(IconView(icon if icon != "database" else "disk", "text3", 16))
+        card.body.addLayout(top)
+        val = make_label(value, "metric", wrap=True)
+        card.body.addWidget(val)
+        grid.addWidget(card, 0, col)
+        grid.setColumnStretch(col, 1)
+        return val
 
-        title = QLabel(label)
-        title.setProperty("class", "MutedText")
-        tile_layout.addWidget(title)
-        tile_layout.addWidget(value_lbl)
+    # ------------------------------------------------------------------ state
+    def set_running(self, running: bool) -> None:
+        """Start or stop all live animations (False marks the scan as finished)."""
+        self._finished = not running
+        self._apply_running(running)
 
-        sub = QLabel(subtext)
-        sub.setStyleSheet("color: #64748b; font-size: 10px;")
-        tile_layout.addWidget(sub)
-        return tile
-
-    def _build_cat_row(self, icon: str, name: str, counter_lbl: QLabel) -> QFrame:
-        row = QFrame()
-        row.setStyleSheet(
-            "background-color: #0f172a; border: 1px solid #1e293b; "
-            "border-radius: 6px; padding: 6px 10px;"
-        )
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(6, 4, 6, 4)
-
-        ic = QLabel(icon)
-        ic.setStyleSheet("font-size: 14px;")
-        row_layout.addWidget(ic)
-
-        nm = QLabel(f"<strong>{name}</strong>")
-        nm.setStyleSheet("color: #cbd5e1; font-size: 12px; background: transparent;")
-        row_layout.addWidget(nm)
-        row_layout.addStretch(1)
-
-        counter_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; background: transparent;")
-        row_layout.addWidget(counter_lbl)
-        return row
+    def _apply_running(self, running: bool) -> None:
+        self.radial_ring.set_active(running)
+        self.progress_bar.set_active(running)
+        self.disk_map.set_active(running)
+        self.live_dot.set_tone("ok" if running else "neutral", running)
+        self.live_lbl.setText("Live" if running else "Idle")
+        self.cancel_btn.setEnabled(running)
 
     def reset(self) -> None:
         """Reset all counters and state before starting a new scan."""
         self._start_time = time.monotonic()
         self._last_bytes = 0
         self._last_time = time.monotonic()
-
+        self._last_candidates = 0
+        self._seen_phases = []
+        for b in self._phase_badges.values():
+            b.hide()
+            b.deleteLater()
+        self._phase_badges = {}
         self.progress_bar.setValue(0)
         self.radial_ring.set_value(0)
-        self.radial_ring.set_status_text("Scanning...")
-        self.phase_label.setText("Starting scan...")
-        self.phase_desc.setText("Initializing block reader and analyzing partitions.")
+        self.radial_ring.set_status_text("Starting")
+        self.phase_label.setText("Starting scan")
+        self.phase_desc.setText("Opening the source read-only and preparing the scan.")
         self.bytes_lbl.setText("0 B / 0 B (0.0%)")
+        self.eta_lbl.setText("")
         self.data_read_metric.setText("0 B")
         self.candidates_lbl.setText("0 candidates")
+        self.bad_lbl.setText("0")
         self.elapsed_lbl.setText("00:00")
         self.throughput_lbl.setText("0.0 MB/s")
-        self.offset_lbl.setText("Current LBA: 0x00000000 (Sector 0)")
-        self.cancel_btn.setEnabled(True)
-        self.total_found_lbl.setText("Total Discovered: 0 Files")
+        self.offset_lbl.setText("Position: sector 0")
+        self.disk_map.reset()
         self.terminal_log.clear()
-        self.append_log("INFO", "Block device opened in strictly read-only mode (GENERIC_READ)")
-        self.append_log(
-            "INFO", "Partition table parsed: Scanning partition volumes and unallocated space"
-        )
+        self.append_log("INFO", "Source opened read-only.")
+        self.append_log("INFO", "Scan started.")
+        self._finished = False
+        self._apply_running(True)
 
     def append_log(self, level: str, msg: str) -> None:
-        """Append a timestamped entry to the live terminal console."""
-        t_str = time.strftime("%H:%M:%S")
-        self.terminal_log.append(f"[{t_str}] [{level}] {msg}")
+        """Append a timestamped entry to the activity log."""
+        self.terminal_log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {level:<5} {msg}")
+
+    def _note_phase(self, phase: str) -> None:
+        if phase in self._seen_phases:
+            return
+        if self._seen_phases:
+            prev = self._phase_badges.get(self._seen_phases[-1])
+            if prev is not None:
+                prev.set_badge(prev.text().replace("● ", ""), "ok")
+        self._seen_phases.append(phase)
+        title = _PHASES.get(phase, (phase.replace("_", " ").capitalize(), "", "primary"))[0]
+        badge = Badge(title, _PHASES.get(phase, ("", "", "primary"))[2], dot=True)
+        self._phase_badges[phase] = badge
+        self.phase_row.insertWidget(self.phase_row.count() - 1, badge)
+        self.append_log("INFO", f"Phase started: {title}")
 
     def update_progress(self, progress: ScanProgress) -> None:
-        """Update metrics based on real domain ScanProgress."""
+        """Update metrics from a real ScanProgress."""
+        if not self._finished and not self.cancel_btn.isEnabled():
+            self._apply_running(True)
         pct = 0.0
         if progress.total_bytes > 0:
-            pct = min(100.0, (progress.bytes_scanned / progress.total_bytes) * 100.0)
-
+            pct = min(100.0, progress.bytes_scanned / progress.total_bytes * 100.0)
+        title, desc, tone = _PHASES.get(
+            progress.phase,
+            (
+                progress.phase.replace("_", " ").capitalize(),
+                "Processing storage blocks.",
+                "primary",
+            ),
+        )
+        self._note_phase(progress.phase)
+        self.phase_label.setText(title)
+        self.phase_desc.setText(desc)
         self.progress_bar.setValue(int(pct))
         self.radial_ring.set_value(pct)
-        self.radial_ring.set_status_text(f"{progress.phase.capitalize()}...")
-
-        scanned_str = _format_size(progress.bytes_scanned)
-        total_str = _format_size(progress.total_bytes)
-        self.bytes_lbl.setText(f"{scanned_str} / {total_str} ({pct:.1f}%)")
-        self.data_read_metric.setText(scanned_str)
-
-        self.candidates_lbl.setText(f"{progress.candidates_found} candidates")
-        self.total_found_lbl.setText(f"Total Discovered: {progress.candidates_found} Files")
-
-        # Elapsed time
+        self.radial_ring.set_status_text(title.split()[0])
+        scanned, total = format_size(progress.bytes_scanned), format_size(progress.total_bytes)
+        self.bytes_lbl.setText(f"{scanned} / {total} ({pct:.1f}%)")
+        self.data_read_metric.setText(scanned)
+        n = progress.candidates_found
+        self.candidates_lbl.setText(f"{n:,} candidate{'s' if n != 1 else ''}")
+        self.bad_lbl.setText(f"{progress.bad_sectors_found:,}")
+        self.disk_map.set_progress(pct / 100.0, tone)
+        if n > self._last_candidates:
+            self.disk_map.ping()
+            self.append_log("FOUND", f"{n - self._last_candidates} new candidate(s), {n:,} total")
+        self._last_candidates = n
         now = time.monotonic()
         elapsed = now - self._start_time
         self.elapsed_lbl.setText(_format_time(elapsed))
-
-        # Throughput
-        delta_t = now - self._last_time
-        if delta_t >= 0.5:
-            delta_bytes = progress.bytes_scanned - self._last_bytes
-            mb_s = (delta_bytes / (1024 * 1024)) / delta_t if delta_t > 0 else 0.0
-            self.throughput_lbl.setText(f"{mb_s:.1f} MB/s")
-            self._last_bytes = progress.bytes_scanned
-            self._last_time = now
-
-        # Current sector
-        hex_offset = f"0x{progress.current_sector * 512:08X}"
-        self.offset_lbl.setText(
-            f"Current LBA: {hex_offset} (Sector {progress.current_sector:,})"
-        )
-
-        # Phase description
-        if progress.phase == "metadata":
-            self.phase_label.setText("Phase 1: Filesystem Metadata Sweep")
-            self.phase_desc.setText("Traversing directory tables and restoring deleted filenames.")
-        elif progress.phase == "carving":
-            self.phase_label.setText("Phase 2: Deep Signature Carving")
-            self.phase_desc.setText(
-                "Searching raw unallocated sectors for file headers (JPEG, PNG, PDF, ZIP)."
-            )
-        elif progress.phase == "lost_volumes":
-            self.phase_label.setText("Phase 3: Lost Volume Scan")
-            self.phase_desc.setText(
-                "Sweeping block boundaries for boot sector records and unlinked VBR headers."
-            )
+        dt = now - self._last_time
+        if dt >= 0.5:
+            mb_s = (progress.bytes_scanned - self._last_bytes) / (1024 * 1024) / dt
+            self.throughput_lbl.setText(f"{max(mb_s, 0.0):.1f} MB/s")
+            self._last_bytes, self._last_time = progress.bytes_scanned, now
+        if elapsed > 3 and 0.5 < pct < 99.5:
+            remaining = elapsed * (100.0 - pct) / pct
+            self.eta_lbl.setText(f"About {_format_time(remaining)} left (estimate)")
         else:
-            self.phase_label.setText(f"Phase: {progress.phase.capitalize()}")
-            self.phase_desc.setText("Processing storage device blocks.")
+            self.eta_lbl.setText("")
+        self.offset_lbl.setText(
+            f"Position: sector {progress.current_sector:,} (offset "
+            f"0x{progress.current_sector * 512:X})"
+        )

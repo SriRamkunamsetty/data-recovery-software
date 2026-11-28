@@ -1,455 +1,357 @@
-"""Candidate recovery results page with filtering, category tree, selection, and preview actions."""
+"""Recovery results: filter, inspect and select candidates to recover."""
+
+from __future__ import annotations
 
 import logging
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
-    QPushButton,
-    QSplitter,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
-    QTreeWidget,
-    QTreeWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
 
 from recoverx.domain.candidate import RecoveryCandidate
 from recoverx.domain.enums import CandidateStatus, RecoverySourceMethod
+from recoverx.presentation.design import icons
+from recoverx.presentation.device_view import format_size
+from recoverx.presentation.pages.base import Page
+from recoverx.presentation.status_view import (
+    ALL_LABELS,
+    CATEGORIES,
+    category_of,
+    status_label,
+    status_tone,
+)
+from recoverx.presentation.widgets.core import (
+    Button,
+    Card,
+    Chip,
+    EmptyState,
+    make_label,
+    pal,
+    qcolor,
+    tone_color,
+)
 
 logger = logging.getLogger(__name__)
 
-
-def _format_size(size_bytes: int) -> str:
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    size_float = float(size_bytes)
-    for unit in ["KiB", "MiB", "GiB", "TiB"]:
-        size_float /= 1024.0
-        if size_float < 1024.0:
-            return f"{size_float:.1f} {unit}"
-    return f"{size_float:.1f} PiB"
+_TONE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 
-class RecoveryResultsPage(QWidget):
-    """Results page displaying discovered candidates with search, filtering, and recovery."""
+class StatusDelegate(QStyledItemDelegate):
+    """Paints a status as a rounded pill (fast even with thousands of rows)."""
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else None
+        if style is not None:
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        if not text:
+            return
+        color = tone_color(str(index.data(_TONE_ROLE) or "neutral"))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        f = QFont(option.font)
+        f.setPixelSize(11)
+        f.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(f)
+        fm = QFontMetrics(f)
+        w = fm.horizontalAdvance(text) + 22
+        r: QRect = option.rect
+        pill = QRectF(r.left() + 8, r.center().y() - 11, min(w, r.width() - 12), 22)
+        path = QPainterPath()
+        path.addRoundedRect(pill, 11, 11)
+        painter.fillPath(path, qcolor(color, 0.14))
+        painter.setPen(QPen(qcolor(color, 0.30), 1))
+        painter.drawPath(path)
+        painter.setPen(QColor(color))
+        painter.drawText(
+            pill,
+            int(Qt.AlignmentFlag.AlignCenter),
+            fm.elidedText(text, Qt.TextElideMode.ElideRight, int(pill.width()) - 14),
+        )
+        painter.restore()
+
+    def sizeHint(  # noqa: N802
+        self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
+    ) -> QSize:
+        return QSize(150, 44)
+
+
+class RecoveryResultsPage(Page):
+    """Shows discovered candidates with search, filters and selection."""
 
     preview_requested = Signal(object)  # RecoveryCandidate
     recovery_requested = Signal(list)  # list[str] (candidate_ids)
     report_requested = Signal()
 
     def __init__(self, parent: Any = None) -> None:
-        super().__init__(parent)
+        super().__init__(
+            "Recovery results",
+            "Run a scan to see recoverable files here.",
+            "Recovery Results Page",
+            "View discovered files, filter by filename or status, preview file contents, "
+            "and recover files",
+            parent,
+        )
         self.all_candidates: list[RecoveryCandidate] = []
         self.filtered_candidates: list[RecoveryCandidate] = []
-        self._selected_category_ext: str | None = None
+        self._selected_category: str | None = None
+        self.summary_subtitle = self.header.subtitle_lbl
+        self._build()
 
-        self.setAccessibleName("Recovery Results Page")
-        self.setAccessibleDescription(
-            "View discovered files, filter by filename or status, "
-            "preview file contents, and recover files"
-        )
+    # ------------------------------------------------------------------ build
+    def _build(self) -> None:
+        self.report_btn = Button("View report", "secondary", "chart", compact=True)
+        self.report_btn.clicked.connect(self.report_requested.emit)
+        self.header.action_row.addWidget(self.report_btn)
 
-        self._setup_ui()
-
-    def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
-
-        # 1. Header with Discovered Summary
-        header_layout = QHBoxLayout()
-        header_text = QVBoxLayout()
-        header_text.setSpacing(2)
-
-        title = QLabel("Recovered Files")
-        title.setProperty("class", "PageTitle")
-        title.setAccessibleName("Recovery Results Page Title")
-        header_text.addWidget(title)
-
-        self.summary_subtitle = QLabel("0 files found (0 B) • Select files to extract and recover")
-        self.summary_subtitle.setProperty("class", "PageSubtitle")
-        header_text.addWidget(self.summary_subtitle)
-        header_layout.addLayout(header_text)
-        header_layout.addStretch(1)
-
-        layout.addLayout(header_layout)
-
-        # 2. Filter Toolbar (Screenshot 5)
-        filter_toolbar = QFrame()
-        filter_toolbar.setProperty("class", "CardFrame")
-        filter_layout = QHBoxLayout(filter_toolbar)
-        filter_layout.setContentsMargins(12, 8, 12, 8)
-        filter_layout.setSpacing(12)
-
-        # Search bar
+        # filter bar
+        bar = Card(padding=14)
+        row = QHBoxLayout()
+        row.setSpacing(12)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("🔍 Search files or paths...")
+        self.search_edit.setPlaceholderText("Search by file name or path…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setAccessibleName("Filename search input")
+        self.search_edit.setAccessibleName("Search files and paths")
         self.search_edit.textChanged.connect(self._apply_filters)
-        filter_layout.addWidget(self.search_edit, stretch=2)
-
-        # Type filter dropdown
-        self.type_combo = QComboBox()
-        self.type_combo.addItems(
-            ["All Types", "Images", "Documents", "Videos", "Archives", "Others"]
-        )
-        self.type_combo.currentTextChanged.connect(self._apply_filters)
-        filter_layout.addWidget(self.type_combo)
-
-        # Status filter dropdown
+        row.addWidget(self.search_edit, 1)
         self.status_combo = QComboBox()
         self.status_combo.setAccessibleName("Candidate status filter dropdown")
-        self.status_combo.addItems(
-            [
-                "All Statuses",
-                CandidateStatus.PREVIEW_VALIDATED.value,
-                CandidateStatus.METADATA_RECOVERED.value,
-                CandidateStatus.SIGNATURE_MATCHED.value,
-                CandidateStatus.TRUNCATED.value,
-                CandidateStatus.CORRUPTED.value,
-                CandidateStatus.OVERWRITTEN.value,
-            ]
-        )
+        self.status_combo.addItems(["All statuses", *ALL_LABELS])
         self.status_combo.currentTextChanged.connect(self._apply_filters)
-        filter_layout.addWidget(self.status_combo)
-
-        # Method filter dropdown
         self.origin_combo = QComboBox()
         self.origin_combo.setAccessibleName("Candidate method filter dropdown")
-        self.origin_combo.addItems(
-            [
-                "All Methods",
-                RecoverySourceMethod.METADATA.value,
-                RecoverySourceMethod.CARVED.value,
-                RecoverySourceMethod.LOST_VOLUME.value,
-            ]
-        )
+        self.origin_combo.addItems(["All methods", *[m.value for m in RecoverySourceMethod]])
         self.origin_combo.currentTextChanged.connect(self._apply_filters)
-        filter_layout.addWidget(self.origin_combo)
+        row.addWidget(self.status_combo)
+        row.addWidget(self.origin_combo)
+        bar.body.addLayout(row)
+        self.chip_row = QHBoxLayout()
+        self.chip_row.setSpacing(8)
+        self._chips: list[Chip] = []
+        bar.body.addLayout(self.chip_row)
+        self.content_layout.addWidget(bar)
 
-        layout.addWidget(filter_toolbar)
-
-        # 3. Main Split View: Left Tree + Right Table (Screenshot 5)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        # Left: Category Tree
-        tree_card = QFrame()
-        tree_card.setProperty("class", "CardFrame")
-        tree_layout = QVBoxLayout(tree_card)
-        tree_layout.setContentsMargins(8, 8, 8, 8)
-
-        tree_header = QLabel("<strong>File Categories</strong>")
-        tree_header.setStyleSheet("color: #94a3b8; font-size: 12px; margin-bottom: 4px;")
-        tree_layout.addWidget(tree_header)
-
-        self.category_tree = QTreeWidget()
-        self.category_tree.setHeaderHidden(True)
-        self.category_tree.itemClicked.connect(self._on_tree_item_clicked)
-        tree_layout.addWidget(self.category_tree)
-        splitter.addWidget(tree_card)
-
-        # Right: Candidate Files Table
-        table_card = QFrame()
-        table_card.setProperty("class", "CardFrame")
-        table_card_layout = QVBoxLayout(table_card)
-        table_card_layout.setContentsMargins(8, 8, 8, 8)
-
-        # Quick selection buttons row inside table card
-        quick_sel_row = QHBoxLayout()
-        sel_all_btn = QPushButton("Select All")
-        sel_all_btn.clicked.connect(self._select_all)
-        quick_sel_row.addWidget(sel_all_btn)
-
-        desel_btn = QPushButton("Deselect All")
-        desel_btn.clicked.connect(self._deselect_all)
-        quick_sel_row.addWidget(desel_btn)
-
-        sel_valid_btn = QPushButton("Select Validated Only")
-        sel_valid_btn.clicked.connect(self._select_validated_only)
-        quick_sel_row.addWidget(sel_valid_btn)
-        quick_sel_row.addStretch(1)
-        table_card_layout.addLayout(quick_sel_row)
-
-        self.table = QTableWidget()
-        self.table.setAccessibleName("Discovered Candidates Table")
-        self.table.setColumnCount(7)
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        # table
+        tc = Card(padding=0)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(16, 14, 16, 10)
+        tools.setSpacing(8)
+        for text, fn in (
+            ("Select all", self._select_all),
+            ("Clear selection", self._deselect_all),
+            ("Select structure-validated", self._select_validated_only),
+        ):
+            b = Button(text, "ghost", compact=True)
+            b.clicked.connect(lambda _c=False, f=fn: f())
+            tools.addWidget(b)
+        tools.addStretch(1)
+        tc.body.addLayout(tools)
+        self.table_stack = QStackedWidget()
+        self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
-            ["", "Filename", "Path / Origin", "Size", "Type", "Status", "Method"]
+            ["", "NAME", "PATH / ORIGIN", "SIZE", "TYPE", "STATUS", "METHOD"]
         )
-        self.table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            5, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            6, QHeaderView.ResizeMode.ResizeToContents
-        )
-
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(44)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setIconSize(QSize(18, 18))
+        self.table.setMinimumHeight(360)
+        self.table.setItemDelegateForColumn(5, StatusDelegate(self.table))
+        hh = self.table.horizontalHeader()
+        hh.setStretchLastSection(False)
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((0, 44), (3, 90), (4, 70), (5, 176), (6, 96)):
+            self.table.setColumnWidth(col, width)
+        hh.setHighlightSections(False)
         self.table.itemChanged.connect(self._on_table_item_changed)
-        table_card_layout.addWidget(self.table)
+        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self.empty = EmptyState(
+            "folder", "No results yet", "Run a scan to see recoverable files here."
+        )
+        self.table_stack.addWidget(self.table)
+        self.table_stack.addWidget(self.empty)
+        self.table_stack.setCurrentWidget(self.empty)
+        tc.body.addWidget(self.table_stack, 1)
+        body.addWidget(tc, 1)
+        host = QWidget()
+        host.setLayout(body)
+        self.content_layout.addWidget(host, 1)
+        self.content_layout.addWidget(
+            make_label(
+                "Statuses describe what was verified about each file. They are not a "
+                "recovery chance.",
+                "caption",
+                wrap=True,
+            )
+        )
 
-        splitter.addWidget(table_card)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 3)
-        layout.addWidget(splitter, stretch=1)
-
-        # 4. Bottom Action Bar (Screenshot 5)
-        bottom_bar = QHBoxLayout()
-        self.sel_count_lbl = QLabel("0 files selected (0 B)")
-        self.sel_count_lbl.setStyleSheet("color: #60a5fa; font-weight: 600; font-size: 13px;")
-        bottom_bar.addWidget(self.sel_count_lbl)
-        bottom_bar.addStretch(1)
-
-        self.preview_btn = QPushButton("👁 Preview File...")
-        self.preview_btn.setProperty("class", "SecondaryButton")
+        foot = self.add_footer()
+        self.sel_count_lbl = make_label("0 files selected (0 B)", "h3")
+        foot.row.addWidget(self.sel_count_lbl, 1)
+        self.preview_btn = Button("Preview file", "secondary", "eye")
         self.preview_btn.clicked.connect(self._on_preview_clicked)
-        bottom_bar.addWidget(self.preview_btn)
-
-        self.report_btn = QPushButton("View Forensic Report →")
-        self.report_btn.setProperty("class", "SecondaryButton")
-        self.report_btn.setAccessibleName("View Forensic Report Button")
-        self.report_btn.clicked.connect(self.report_requested.emit)
-        bottom_bar.addWidget(self.report_btn)
-
-        export_list_btn = QPushButton("Export List...")
-        export_list_btn.setProperty("class", "SecondaryButton")
-        bottom_bar.addWidget(export_list_btn)
-
-        self.recover_btn = QPushButton("Recover Selected Files →")
-        self.recover_btn.setProperty("class", "PrimaryButton")
-        self.recover_btn.setAccessibleName("Recover Selected Files Button")
+        self.recover_btn = Button("Recover selected files", "primary", "download")
+        self.recover_btn.setEnabled(False)
         self.recover_btn.clicked.connect(self._on_recover_clicked)
-        bottom_bar.addWidget(self.recover_btn)
+        foot.row.addWidget(self.preview_btn)
+        foot.row.addWidget(self.recover_btn)
 
-        layout.addLayout(bottom_bar)
-
+    # ------------------------------------------------------------------- data
     def set_candidates(self, candidates: list[RecoveryCandidate]) -> None:
         """Populate the table and category tree with discovered candidates."""
         self.all_candidates = candidates
-        total_size = sum(c.size_bytes for c in candidates)
-        self.summary_subtitle.setText(
-            f"{len(candidates):,} files found ({_format_size(total_size)}) • "
-            "Select files to extract and recover"
-        )
+        total = sum(c.size_bytes for c in candidates)
+        if candidates:
+            self.summary_subtitle.setText(
+                f"{len(candidates):,} files found ({format_size(total)}). Select the "
+                "ones to recover."
+            )
+        else:
+            self.summary_subtitle.setText("No files were found by this scan.")
+            self.empty.set_content(
+                "No files found", "Try a Deep scan, or scan a disk image of the device.", "search"
+            )
+        self._selected_category = None
         self._populate_category_tree()
         self._apply_filters()
 
     def _populate_category_tree(self) -> None:
-        self.category_tree.clear()
-        all_root = QTreeWidgetItem([f"📁 All Files ({len(self.all_candidates)})"])
-        all_root.setData(0, Qt.ItemDataRole.UserRole, None)
-
-        img_exts = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".svg"}
-        doc_exts = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".txt", ".csv"}
-        vid_exts = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv"}
-        arc_exts = {".zip", ".rar", ".7z", ".tar", ".gz"}
-
-        counts: dict[str, dict[str, int]] = {
-            "Images": {},
-            "Documents": {},
-            "Videos": {},
-            "Archives": {},
-            "Other Files": {},
-        }
-
+        for old_chip in self._chips:
+            self.chip_row.removeWidget(old_chip)
+            old_chip.hide()
+            old_chip.deleteLater()
+        self._chips = []
+        while self.chip_row.count():
+            self.chip_row.takeAt(0)
+        counts: dict[str, int] = {}
         for c in self.all_candidates:
-            ext = c.extension.lower()
-            if ext in img_exts:
-                counts["Images"][ext] = counts["Images"].get(ext, 0) + 1
-            elif ext in doc_exts:
-                counts["Documents"][ext] = counts["Documents"].get(ext, 0) + 1
-            elif ext in vid_exts:
-                counts["Videos"][ext] = counts["Videos"].get(ext, 0) + 1
-            elif ext in arc_exts:
-                counts["Archives"][ext] = counts["Archives"].get(ext, 0) + 1
-            else:
-                counts["Other Files"][ext] = counts["Other Files"].get(ext, 0) + 1
+            cat = category_of(c.extension)
+            counts[cat] = counts.get(cat, 0) + 1
+        entries: list[tuple[str, str | None, int]] = [("All files", None, len(self.all_candidates))]
+        entries += [(n, n, counts[n]) for n in (*CATEGORIES, "Other") if counts.get(n)]
+        for label, key, count in entries:
+            chip = Chip(label, count)
+            chip.setChecked(key is None)
+            chip.clicked.connect(lambda _c=False, k=key, ch=chip: self._on_chip(k, ch))
+            self._chips.append(chip)
+            self.chip_row.addWidget(chip)
+        self.chip_row.addStretch(1)
 
-        icons = {
-            "Images": "📷",
-            "Documents": "📄",
-            "Videos": "🎬",
-            "Archives": "📦",
-            "Other Files": "📁",
-        }
-
-        for cat, subcounts in counts.items():
-            tot = sum(subcounts.values())
-            cat_item = QTreeWidgetItem([f"{icons[cat]} {cat} ({tot})"])
-            cat_item.setData(0, Qt.ItemDataRole.UserRole, cat)
-            for ext, cnt in subcounts.items():
-                child = QTreeWidgetItem([f"{ext.upper().lstrip('.')} ({cnt})"])
-                child.setData(0, Qt.ItemDataRole.UserRole, ext)
-                cat_item.addChild(child)
-            all_root.addChild(cat_item)
-
-        self.category_tree.addTopLevelItem(all_root)
-        all_root.setExpanded(True)
-
-    def _on_tree_item_clicked(self, item: QTreeWidgetItem, column: int) -> None:
-        target = item.data(0, Qt.ItemDataRole.UserRole)
-        self._selected_category_ext = target
+    def _on_chip(self, key: str | None, chip: Chip) -> None:
+        for c in self._chips:
+            c.setChecked(c is chip)
+        self._selected_category = key
         self._apply_filters()
 
-    def _apply_filters(self) -> None:
-        search_text = self.search_edit.text().strip().lower()
+    def _apply_filters(self, *_args: Any) -> None:
+        text = self.search_edit.text().strip().lower()
         status_filter = self.status_combo.currentText()
-        origin_filter = self.origin_combo.currentText()
-
-        img_exts = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".svg"}
-        doc_exts = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".txt", ".csv"}
-        vid_exts = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv"}
-        arc_exts = {".zip", ".rar", ".7z", ".tar", ".gz"}
-
-        filtered = []
+        method_filter = self.origin_combo.currentText()
+        sel = self._selected_category
+        out = []
         for c in self.all_candidates:
-            # 1. Search text
-            if search_text and (
-                search_text not in c.filename.lower()
-                and search_text not in c.relative_path.lower()
-            ):
+            if text and text not in c.filename.lower() and text not in c.relative_path.lower():
                 continue
-
-            # 2. Status filter
-            if status_filter != "All Statuses" and c.status.value != status_filter:
+            if status_filter != "All statuses" and status_label(c.status) != status_filter:
                 continue
-
-            # 3. Method filter
-            if origin_filter != "All Methods" and c.source_method.value != origin_filter:
+            if method_filter != "All methods" and c.source_method.value != method_filter:
                 continue
-
-            # 4. Tree category selection
-            if self._selected_category_ext:
-                ext = c.extension.lower()
-                cat = self._selected_category_ext
-                if cat == "Images" and ext not in img_exts:
-                    continue
-                if cat == "Documents" and ext not in doc_exts:
-                    continue
-                if cat == "Videos" and ext not in vid_exts:
-                    continue
-                if cat == "Archives" and ext not in arc_exts:
-                    continue
-                if cat == "Other Files" and (
-                    ext in img_exts or ext in doc_exts or ext in vid_exts or ext in arc_exts
-                ):
-                    continue
-                if cat.startswith(".") and ext != cat:
-                    continue
-
-            filtered.append(c)
-
-        self.filtered_candidates = filtered
+            if sel and category_of(c.extension) != sel:
+                continue
+            out.append(c)
+        self.filtered_candidates = out
         self._update_table()
 
     def _update_table(self) -> None:
+        p = pal()
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.filtered_candidates))
-
         for row, c in enumerate(self.filtered_candidates):
-            # Checkbox item
-            chk_item = QTableWidgetItem()
-            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk_item.setCheckState(Qt.CheckState.Unchecked)
-            self.table.setItem(row, 0, chk_item)
-
-            # Filename
-            file_item = QTableWidgetItem(c.filename)
-            file_item.setData(Qt.ItemDataRole.UserRole, c.candidate_id)
-            self.table.setItem(row, 1, file_item)
-
-            # Path / Origin
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(row, 0, chk)
+            name = QTableWidgetItem(c.filename)
+            name.setData(Qt.ItemDataRole.UserRole, c.candidate_id)
+            name.setIcon(icons.icon(icons.file_icon_name(c.extension), p.text2, 18))
+            self.table.setItem(row, 1, name)
             self.table.setItem(row, 2, QTableWidgetItem(c.relative_path or "/"))
-
-            # Size
-            size_item = QTableWidgetItem(_format_size(c.size_bytes))
-            size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(row, 3, size_item)
-
-            # Type
-            type_item = QTableWidgetItem(c.extension.upper().lstrip(".") or "BIN")
-            self.table.setItem(row, 4, type_item)
-
-            # Status pill
-            status_item = QTableWidgetItem(c.status.value)
-            if c.status == CandidateStatus.PREVIEW_VALIDATED:
-                status_item.setForeground(Qt.GlobalColor.green)
-            elif c.status == CandidateStatus.CORRUPTED:
-                status_item.setForeground(Qt.GlobalColor.red)
-            elif c.status == CandidateStatus.TRUNCATED:
-                status_item.setForeground(Qt.GlobalColor.yellow)
-            self.table.setItem(row, 5, status_item)
-
-            # Method
-            method_item = QTableWidgetItem(c.source_method.value)
-            self.table.setItem(row, 6, method_item)
-
+            size = QTableWidgetItem(format_size(c.size_bytes))
+            size.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(row, 3, size)
+            self.table.setItem(row, 4, QTableWidgetItem(c.extension.upper().lstrip(".") or "BIN"))
+            st = QTableWidgetItem(status_label(c.status))
+            st.setData(_TONE_ROLE, status_tone(c.status))
+            self.table.setItem(row, 5, st)
+            self.table.setItem(row, 6, QTableWidgetItem(c.source_method.value))
         self.table.blockSignals(False)
+        self.table_stack.setCurrentWidget(self.table if self.filtered_candidates else self.empty)
+        if self.all_candidates and not self.filtered_candidates:
+            self.empty.set_content(
+                "No matching files", "Change the search text or filters to see more.", "search"
+            )
         self._update_selection_counter()
 
+    # -------------------------------------------------------------- selection
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
             self._update_selection_counter()
 
     def _update_selection_counter(self) -> None:
-        selected_ids = self._get_selected_candidate_ids()
-        cands_map = {c.candidate_id: c for c in self.all_candidates}
-        tot_bytes = sum(cands_map[cid].size_bytes for cid in selected_ids if cid in cands_map)
-        self.sel_count_lbl.setText(
-            f"{len(selected_ids):,} files selected ({_format_size(tot_bytes)})"
-        )
-        self.recover_btn.setEnabled(len(selected_ids) > 0)
+        ids = self._get_selected_candidate_ids()
+        by_id = {c.candidate_id: c for c in self.all_candidates}
+        total = sum(by_id[i].size_bytes for i in ids if i in by_id)
+        self.sel_count_lbl.setText(f"{len(ids):,} files selected ({format_size(total)})")
+        self.recover_btn.setEnabled(len(ids) > 0)
 
-    def _select_all(self) -> None:
-        self.table.blockSignals(True)
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if item:
-                item.setCheckState(Qt.CheckState.Checked)
-        self.table.blockSignals(False)
-        self._update_selection_counter()
-
-    def _deselect_all(self) -> None:
-        self.table.blockSignals(True)
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if item:
-                item.setCheckState(Qt.CheckState.Unchecked)
-        self.table.blockSignals(False)
-        self._update_selection_counter()
-
-    def _select_validated_only(self) -> None:
+    def _set_all(self, state: Qt.CheckState, only: CandidateStatus | None = None) -> None:
         self.table.blockSignals(True)
         for row, c in enumerate(self.filtered_candidates):
             item = self.table.item(row, 0)
             if item:
-                if c.status == CandidateStatus.PREVIEW_VALIDATED:
-                    item.setCheckState(Qt.CheckState.Checked)
-                else:
-                    item.setCheckState(Qt.CheckState.Unchecked)
+                on = state == Qt.CheckState.Checked and (only is None or c.status == only)
+                item.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
         self._update_selection_counter()
+
+    def _select_all(self) -> None:
+        self._set_all(Qt.CheckState.Checked)
+
+    def _deselect_all(self) -> None:
+        self._set_all(Qt.CheckState.Unchecked)
+
+    def _select_validated_only(self) -> None:
+        self._set_all(Qt.CheckState.Checked, CandidateStatus.PREVIEW_VALIDATED)
 
     def _get_selected_candidate_ids(self) -> list[str]:
         selected: list[str] = []
@@ -457,10 +359,9 @@ class RecoveryResultsPage(QWidget):
             chk = self.table.item(row, 0)
             if chk and chk.checkState() == Qt.CheckState.Checked:
                 file_item = self.table.item(row, 1)
-                if file_item:
-                    cid = file_item.data(Qt.ItemDataRole.UserRole)
-                    if cid:
-                        selected.append(cid)
+                cid = file_item.data(Qt.ItemDataRole.UserRole) if file_item else None
+                if cid:
+                    selected.append(cid)
         return selected
 
     def _on_row_double_clicked(self, row: int, column: int) -> None:
@@ -469,14 +370,12 @@ class RecoveryResultsPage(QWidget):
 
     def _on_preview_clicked(self) -> None:
         rows = self.table.selectedItems()
-        if rows:
-            row = rows[0].row()
-            if 0 <= row < len(self.filtered_candidates):
-                self.preview_requested.emit(self.filtered_candidates[row])
+        if rows and 0 <= rows[0].row() < len(self.filtered_candidates):
+            self.preview_requested.emit(self.filtered_candidates[rows[0].row()])
         elif self.filtered_candidates:
             self.preview_requested.emit(self.filtered_candidates[0])
 
     def _on_recover_clicked(self) -> None:
-        selected_ids = self._get_selected_candidate_ids()
-        if selected_ids:
-            self.recovery_requested.emit(selected_ids)
+        ids = self._get_selected_candidate_ids()
+        if ids:
+            self.recovery_requested.emit(ids)

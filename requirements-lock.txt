@@ -381,12 +381,12 @@ pyside6-essentials==6.12.0 \
     #   pyside6
     #   pyside6-addons
     #   pyside6-pdf
-pyside6-pdf==6.12.0.140 \
-    --hash=sha256:0c94370b6b9d65fbfe54f9d6d25df0677db0cdcfd0a842a63958a3603a42007c \
-    --hash=sha256:2b63ee1f8ce3d3b2b648be2ebda483dd0fbca8d44c92a6c6f924033ac7fbde8c \
-    --hash=sha256:4971ba1a0ca15e7c29cfd808e9600aeb46b2305dad01456eb09fa3197166268e \
-    --hash=sha256:74287989dd24a82ac1604e27a2d4530a0ab71ff03cdf878c16fdbcf5144373fb \
-    --hash=sha256:ce6e4d858df1eb4e2adcbd8ba212f3611ce60f9978881fe10d417f36013a6ff9
+pyside6-pdf==6.12.1.140 \
+    --hash=sha256:14f3b9a39dcc99a46915eb49d145d134b056700031604c52af67e1a0f0a7ff37 \
+    --hash=sha256:5a209b55a32887f79d32b1144554f1331df9cf7edc3fe969da47ccaf253e2278 \
+    --hash=sha256:b0950f50c5a92d58e101f48cdd2bc88de067e943e3c9a4104c9f185571432884 \
+    --hash=sha256:e20fb5f050e7e9d18cbbf5bbd067d18d161085f84866d9103b911e08ca45296d \
+    --hash=sha256:e52e2bdac52639e09ad5067ef7b1e91f3a1dc992107658e1f500ff2b35bd4f75
     # via pyside6
 pyside6-webengine==6.12.0.140 \
     --hash=sha256:44d1fac2a057a71b8f947fc5177a95fab8a0ea4e2fda068f223a00fd0193a8c7 \
